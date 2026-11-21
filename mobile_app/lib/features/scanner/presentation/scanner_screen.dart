@@ -331,6 +331,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
   void _openShowtimePickerModal() {
     showModalBottomSheet(
       context: context,
+      useRootNavigator: true,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (sheetCtx) {
@@ -343,15 +344,18 @@ class _ScannerScreenState extends State<ScannerScreen> {
               {'id': 'room4', 'name': 'Phòng chiếu số 4'},
             ];
 
+            final bottomInset = MediaQuery.of(sheetCtx).viewPadding.bottom;
             return Container(
+              margin: EdgeInsets.fromLTRB(10, 0, 10, 92 + bottomInset),
               constraints: BoxConstraints(
-                maxHeight: MediaQuery.of(sheetCtx).size.height * 0.85,
+                maxHeight: MediaQuery.of(sheetCtx).size.height * 0.78,
               ),
               decoration: BoxDecoration(
                 color: CSAppColors.surface,
-                borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(color: CSAppColors.border, width: 1.2),
               ),
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -409,14 +413,18 @@ class _ScannerScreenState extends State<ScannerScreen> {
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w600,
-                            color: isSelected ? Colors.white : CSAppColors.textSecondary,
+                            color: isSelected
+                                ? Colors.white
+                                : CSAppColors.textSecondary,
                           ),
                         ),
                         selected: isSelected,
                         selectedColor: CSAppColors.primary,
                         backgroundColor: CSAppColors.surfaceStrong,
                         side: BorderSide(
-                          color: isSelected ? CSAppColors.primary : CSAppColors.border,
+                          color: isSelected
+                              ? CSAppColors.primary
+                              : CSAppColors.border,
                         ),
                         onSelected: (val) {
                           if (val && _activeRoomId != r['id']) {
@@ -656,7 +664,8 @@ class _ScannerScreenState extends State<ScannerScreen> {
                                                           child: Icon(
                                                             Icons
                                                                 .movie_outlined,
-                                                            color: CSAppColors.muted,
+                                                            color: CSAppColors
+                                                                .muted,
                                                             size: 18,
                                                           ),
                                                         ),
@@ -717,7 +726,8 @@ class _ScannerScreenState extends State<ScannerScreen> {
                                                         fontWeight:
                                                             FontWeight.w600,
                                                         fontSize: 13,
-                                                        color: CSAppColors.textPrimary,
+                                                        color: CSAppColors
+                                                            .textPrimary,
                                                       ),
                                                     ),
                                                   ),
@@ -798,7 +808,8 @@ class _ScannerScreenState extends State<ScannerScreen> {
                                                             vertical: 2,
                                                           ),
                                                       decoration: BoxDecoration(
-                                                        color: CSAppColors.border,
+                                                        color:
+                                                            CSAppColors.border,
                                                         borderRadius:
                                                             BorderRadius.circular(
                                                               4,
@@ -879,12 +890,10 @@ class _ScannerScreenState extends State<ScannerScreen> {
             return;
           }
 
-          final String ticketRoom = '${data['room']}'
-              .replaceAll('seats_config_', '')
-              .trim();
-          final String currentRoom = _activeRoomId
-              .replaceAll('seats_config_', '')
-              .trim();
+          final String ticketRoom = ApiClient.normalizeRoomId(
+            '${data['room']}',
+          );
+          final String currentRoom = ApiClient.normalizeRoomId(_activeRoomId);
 
           if (ticketRoom != currentRoom) {
             _showResultBottomSheet(
@@ -1059,24 +1068,29 @@ class _ScannerScreenState extends State<ScannerScreen> {
     final movie = _movie;
     showModalBottomSheet(
       context: context,
+      useRootNavigator: true,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (sheetContext) {
-        return CSScanResultView(
-          result: CSMockScanResult(
-            type: type,
-            title: title,
-            seat: seat,
-            quantity: '1 vé',
-            customer: customer,
-            ticketCode: ticketCode,
-            usedAt: time,
-            previousGate: previousGate,
-            scanned: _scannedCount,
-            total: movie.capacity,
+        final bottomInset = MediaQuery.of(sheetContext).viewPadding.bottom;
+        return Padding(
+          padding: EdgeInsets.only(bottom: 88 + bottomInset),
+          child: CSScanResultView(
+            result: CSMockScanResult(
+              type: type,
+              title: title,
+              seat: seat,
+              quantity: '1 vé',
+              customer: customer,
+              ticketCode: ticketCode,
+              usedAt: time,
+              previousGate: previousGate,
+              scanned: _scannedCount,
+              total: movie.capacity,
+            ),
+            movie: movie,
+            onScanNext: () => Navigator.pop(sheetContext),
           ),
-          movie: movie,
-          onScanNext: () => Navigator.pop(sheetContext),
         );
       },
     ).then((_) {
@@ -1215,7 +1229,9 @@ class _ScannerScreenState extends State<ScannerScreen> {
               padding: const EdgeInsets.fromLTRB(20, 16, 20, 126),
               decoration: BoxDecoration(
                 color: CSAppColors.background,
-                borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(24),
+                ),
               ),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -1238,7 +1254,11 @@ class _ScannerScreenState extends State<ScannerScreen> {
                           label: 'Đã soát',
                           color: CSAppColors.primary,
                         ),
-                        Container(width: 1, height: 30, color: CSAppColors.border),
+                        Container(
+                          width: 1,
+                          height: 30,
+                          color: CSAppColors.border,
+                        ),
                         _StatItem(
                           value: '${_movie.capacity}',
                           label: 'Tổng vé',
@@ -1328,10 +1348,7 @@ class _ScannerHoleShape extends ShapeBorder {
   final Size holeSize;
   final double verticalOffset;
 
-  const _ScannerHoleShape({
-    required this.holeSize,
-    this.verticalOffset = 0,
-  });
+  const _ScannerHoleShape({required this.holeSize, this.verticalOffset = 0});
 
   @override
   EdgeInsetsGeometry get dimensions => EdgeInsets.zero;
@@ -1383,10 +1400,7 @@ class _StatItem extends StatelessWidget {
             color: color ?? CSAppColors.textPrimary,
           ),
         ),
-        Text(
-          label,
-          style: TextStyle(fontSize: 12, color: CSAppColors.muted),
-        ),
+        Text(label, style: TextStyle(fontSize: 12, color: CSAppColors.muted)),
       ],
     );
   }

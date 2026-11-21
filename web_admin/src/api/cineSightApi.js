@@ -199,12 +199,79 @@ export const getRoomsConfig = async () => {
   return res.data.rooms || [];
 };
 
+export const createRoom = async (payload) => {
+  const res = await api.post('/api/v1/rooms', payload);
+  return res.data;
+};
+
+export const updateRoom = async (roomId, payload) => {
+  const res = await api.put(`/api/v1/rooms/${roomId}`, payload);
+  return res.data;
+};
+
+export const deleteRoom = async (roomId) => {
+  const res = await api.delete(`/api/v1/rooms/${roomId}`);
+  return res.data;
+};
+
+export const uploadCalibrationImage = async (roomId, imageFile) => {
+  const formData = new FormData();
+  formData.append('file', imageFile);
+  const res = await api.post(`/api/v1/calibration_image/${roomId}`, formData);
+  return res.data;
+};
+
+export const manageRoomSeats = async (roomId, payload) => {
+  const res = await api.post(`/api/v1/rooms/${roomId}/seats/manage`, payload);
+  return res.data;
+};
+
 export const getShowtimes = async (roomId = null, date = null) => {
   const params = {};
   if (roomId) params.room_id = roomId;
   if (date) params.date = date;
   const res = await api.get('/api/v1/showtimes', { params });
   return res.data.showtimes || [];
+};
+
+export const getShowtimesWithMeta = async (roomId = null, date = null) => {
+  const params = {};
+  if (roomId) params.room_id = roomId;
+  if (date) params.date = date;
+  const res = await api.get('/api/v1/showtimes', { params });
+  return res.data;
+};
+
+export const getFreeSlots = async (roomId, date, durationMinutes = 110, gapMinutes = 15, excludeId = null) => {
+  const params = { room_id: roomId, date, duration_minutes: durationMinutes, gap_minutes: gapMinutes };
+  if (excludeId) params.exclude_id = excludeId;
+  const res = await api.get('/api/v1/showtimes/free-slots', { params });
+  return res.data.slots || [];
+};
+
+export const createShowtime = async (payload) => {
+  const res = await api.post('/api/v1/showtimes', payload);
+  return res.data;
+};
+
+export const updateShowtime = async (showtimeDbId, payload) => {
+  const res = await api.put(`/api/v1/showtimes/${showtimeDbId}`, payload);
+  return res.data;
+};
+
+export const deleteShowtime = async (showtimeDbId, force = false) => {
+  const res = await api.delete(`/api/v1/showtimes/${showtimeDbId}`, { params: { force } });
+  return res.data;
+};
+
+export const copyDayShowtimes = async (payload) => {
+  const res = await api.post('/api/v1/showtimes/copy-day', payload);
+  return res.data;
+};
+
+export const autoScheduleShowtimes = async (payload) => {
+  const res = await api.post('/api/v1/showtimes/auto-schedule', payload);
+  return res.data;
 };
 
 export const getTicketsList = async (roomId, showId) => {
@@ -296,12 +363,36 @@ export const getIncidentCategories = async () => {
   return res.data.categories || [];
 };
 
-export const getMovies = async (activeOnly = true) => {
-  const res = await api.get('/api/v1/movies', { params: { active_only: activeOnly } });
+export const getMovies = async (activeOnly = true, date = null) => {
+  const params = { active_only: activeOnly };
+  if (date) params.date = date;
+  const res = await api.get('/api/v1/movies', { params });
   return res.data.movies || [];
 };
 
-export const getRoomSeats = async (roomId) => {
-  const res = await api.get(`/api/v1/rooms/${roomId}/seats`);
+export const createMovie = async (payload) => {
+  const res = await api.post('/api/v1/movies', payload);
+  return res.data;
+};
+
+export const updateMovie = async (movieId, payload) => {
+  const res = await api.put(`/api/v1/movies/${movieId}`, payload);
+  return res.data;
+};
+
+export const toggleMovieStatus = async (movieId, isActive) => {
+  const res = await api.patch(`/api/v1/movies/${movieId}/status`, { is_active: isActive });
+  return res.data;
+};
+
+export const syncMovies = async () => {
+  const res = await api.post('/api/v1/movies/sync');
+  return res.data;
+};
+
+export const getRoomSeats = async (roomId, showId = null) => {
+  const params = {};
+  if (showId) params.show_id = showId;
+  const res = await api.get(`/api/v1/rooms/${roomId}/seats`, { params });
   return res.data;
 };

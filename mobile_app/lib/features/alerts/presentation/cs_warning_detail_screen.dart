@@ -5,6 +5,7 @@ import 'package:mobile_app/core/widgets/cs_primary_button.dart';
 import 'package:mobile_app/core/widgets/cs_screen_header.dart';
 import 'package:mobile_app/core/utils/room_utils.dart';
 import 'package:mobile_app/core/widgets/cs_app_card.dart';
+import 'package:mobile_app/features/rooms/presentation/widgets/cs_seat_map.dart';
 
 class CSWarningDetailScreen extends StatefulWidget {
   final VoidCallback? onResolved;
@@ -158,6 +159,58 @@ class _CSWarningDetailScreenState extends State<CSWarningDetailScreen> {
                               ),
                             ],
                           ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  CSAppCard(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              'VỊ TRÍ TRÊN SƠ ĐỒ RẠP ($room)',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                                letterSpacing: 1.0,
+                                color: CSAppColors.muted,
+                              ),
+                            ),
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: color.withValues(alpha: 0.16),
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(color: color),
+                              ),
+                              child: Text(
+                                'Ghế $seat',
+                                style: TextStyle(
+                                  color: color,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        CSSeatMap(
+                          roomId: alert['room_id']?.toString() ?? 'room1',
+                          showWarnings: true,
+                          fitToWidth: true,
+                          highlightedSeat: '$seat',
+                          warningSeats: isIllegal
+                              ? ((alert['all_alerted_seats'] as List?)
+                                      ?.map((e) => e.toString())
+                                      .toList() ??
+                                  ['$seat'])
+                              : const [],
+                          missingSeats: isMissing ? ['$seat'] : const [],
                         ),
                       ],
                     ),

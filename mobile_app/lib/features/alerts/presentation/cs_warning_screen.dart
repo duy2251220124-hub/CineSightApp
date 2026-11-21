@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:mobile_app/core/network/api_client.dart';
 import 'package:mobile_app/theme/app_theme.dart';
 import 'package:mobile_app/features/alerts/presentation/cs_warning_detail_screen.dart';
+import 'package:mobile_app/features/rooms/presentation/widgets/cs_seat_map.dart';
 import 'package:mobile_app/core/utils/room_utils.dart';
 
 class CSWarningScreen extends StatefulWidget {
@@ -25,6 +26,7 @@ class CSWarningScreenState extends State<CSWarningScreen> {
   bool _isLoading = true;
   final Set<String> _expandedRooms = {};
   bool _isBatchResolving = false;
+  bool _isCameraView = false;
 
   @override
   void initState() {
@@ -64,6 +66,14 @@ class CSWarningScreenState extends State<CSWarningScreen> {
     return groups;
   }
 
+  static String _normSeatKey(String code) {
+    final m = RegExp(r'^([a-zA-Z]+)\s*0*(\d+)$').firstMatch(code.trim());
+    if (m != null) {
+      return '${m.group(1)!.toUpperCase()}${int.parse(m.group(2)!)}';
+    }
+    return code.trim().toUpperCase();
+  }
+
   Future<void> _showResolveOptionsSheet(
     String roomId,
     String showId,
@@ -72,18 +82,43 @@ class CSWarningScreenState extends State<CSWarningScreen> {
   ) async {
     final selectedResolution = await showModalBottomSheet<String>(
       context: context,
-      backgroundColor: CSAppColors.surface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
-      ),
+      useRootNavigator: true,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
       builder: (ctx) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(18, 16, 18, 20),
+        final bottomInset = MediaQuery.of(ctx).viewPadding.bottom;
+        return Padding(
+          // Đẩy toàn bộ khung hộp thoại cao lên trên thanh điều hướng dưới (98px)
+          padding: EdgeInsets.fromLTRB(12, 0, 12, 98 + bottomInset),
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(18, 14, 18, 18),
+            decoration: BoxDecoration(
+              color: CSAppColors.surface,
+              borderRadius: BorderRadius.circular(22),
+              border: Border.all(color: CSAppColors.border, width: 1.2),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.28),
+                  blurRadius: 24,
+                  offset: const Offset(0, 8),
+                ),
+              ],
+            ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    margin: const EdgeInsets.only(bottom: 12),
+                    decoration: BoxDecoration(
+                      color: CSAppColors.border,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
                 Text(
                   'Chọn kết quả xử lý ($roomDisplayName)',
                   style: TextStyle(
@@ -100,7 +135,7 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                 const SizedBox(height: 14),
                 ListTile(
                   shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: BorderRadius.circular(12),
                     side: BorderSide(color: CSAppColors.danger.withValues(alpha: 0.5)),
                   ),
                   leading: const Icon(Icons.gpp_maybe_outlined, color: CSAppColors.danger),
@@ -121,7 +156,7 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                 const SizedBox(height: 10),
                 ListTile(
                   shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: BorderRadius.circular(12),
                     side: BorderSide(color: CSAppColors.success.withValues(alpha: 0.5)),
                   ),
                   leading: const Icon(Icons.verified_outlined, color: CSAppColors.success),
@@ -411,53 +446,176 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                                         ),
                                       ),
 
-                                      // Danh sách Chip các ghế cảnh báo
-                                      Padding(
-                                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                                        child: Wrap(
-                                          spacing: 6,
-                                          runSpacing: 6,
-                                          children: roomAlerts.map((warning) {
-                                            final atype = warning['alert_type']?.toString() ?? '';
-                                            final sName = warning['seat_id']?.toString() ?? 'N/A';
-                                            final tier = warning['seat_tier']?.toString() ?? '';
-                                            final isHopping = warning['suspected_type'] == 'vip_seat_hopping';
-                                            final isDup = atype == 'duplicate_scan';
-                                            final isForged = atype == 'forged_ticket';
-                                            final isIll = atype == 'illegal_occupant' || isDup || isForged;
-                                            final c = isIll ? CSAppColors.danger : CSAppColors.warning;
-                                            final labelText = isHopping
-                                                ? 'Ghế $sName (VIP ⬆️ từ ${warning["hopping_from"]})'
-                                                : isDup
-                                                    ? 'Ghế $sName (Quét trùng)'
-                                                    : isForged
-                                                        ? 'Ghế $sName (Vé giả)'
-                                                        : 'Ghế $sName${tier == "VIP" ? " (VIP)" : ""}';
-                                            return Container(
-                                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                      // Sơ đồ ghế cảnh báo trực quan ngay trong thẻ phòng
+                                      Builder(
+                                        builder: (context) {
+                                          final redSeats = <String>[];
+                                          final amberSeats = <String>[];
+                                          final Map<String, Map<String, dynamic>> alertByNormSeat = {};
+
+                                          for (final w in roomAlerts) {
+                                            final sName = w['seat_id']?.toString() ?? '';
+                                            if (sName.isEmpty) continue;
+                                            final atype = w['alert_type']?.toString() ?? '';
+                                            final isIll = atype == 'illegal_occupant' ||
+                                                atype == 'duplicate_scan' ||
+                                                atype == 'forged_ticket';
+                                            if (isIll) {
+                                              redSeats.add(sName);
+                                            } else {
+                                              amberSeats.add(sName);
+                                            }
+                                            alertByNormSeat[_normSeatKey(sName)] =
+                                                Map<String, dynamic>.from(w as Map);
+                                          }
+
+                                          return Padding(
+                                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                                            child: Container(
+                                              width: double.infinity,
+                                              padding: const EdgeInsets.fromLTRB(10, 10, 10, 8),
                                               decoration: BoxDecoration(
-                                                color: c.withValues(alpha: 0.15),
-                                                borderRadius: BorderRadius.circular(6),
-                                                border: Border.all(color: c.withValues(alpha: 0.6)),
+                                                color: CSAppColors.surfaceStrong,
+                                                borderRadius: BorderRadius.circular(10),
+                                                border: Border.all(
+                                                  color: CSAppColors.border,
+                                                ),
                                               ),
-                                              child: Row(
-                                                mainAxisSize: MainAxisSize.min,
+                                              child: Column(
                                                 children: [
-                                                  Icon(isIll ? Icons.person_off : Icons.event_seat, size: 13, color: c),
-                                                  const SizedBox(width: 4),
-                                                  Text(
-                                                    labelText,
-                                                    style: TextStyle(
-                                                      color: c,
-                                                      fontSize: 11,
-                                                      fontWeight: FontWeight.bold,
+                                                  Row(
+                                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                                    children: [
+                                                      Row(
+                                                        children: [
+                                                          const Icon(
+                                                            Icons.grid_view_rounded,
+                                                            size: 14,
+                                                            color: CSAppColors.danger,
+                                                          ),
+                                                          const SizedBox(width: 5),
+                                                          Text(
+                                                            'SƠ ĐỒ GHẾ CẢNH BÁO TRỰC QUAN',
+                                                            style: TextStyle(
+                                                              fontSize: 11,
+                                                              fontWeight: FontWeight.w800,
+                                                              color: CSAppColors.textPrimary,
+                                                              letterSpacing: 0.4,
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      ),
+                                                      Row(
+                                                        children: [
+                                                          _buildMiniLegendDot(CSAppColors.danger, 'Vi phạm (${redSeats.length})'),
+                                                          if (amberSeats.isNotEmpty) ...[
+                                                            const SizedBox(width: 8),
+                                                            _buildMiniLegendDot(CSAppColors.warning, 'Vắng (${amberSeats.length})'),
+                                                          ],
+                                                        ],
+                                                      ),
+                                                    ],
+                                                  ),
+                                                    const SizedBox(height: 6),
+                                                    Row(
+                                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                                      children: [
+                                                        Expanded(
+                                                          child: Text(
+                                                            'Chạm vào ô ghế màu đỏ trên sơ đồ để xử lý từng ghế',
+                                                            style: TextStyle(
+                                                              fontSize: 10.5,
+                                                              color: CSAppColors.muted,
+                                                            ),
+                                                          ),
+                                                        ),
+                                                        const SizedBox(width: 6),
+                                                        InkWell(
+                                                          borderRadius: BorderRadius.circular(999),
+                                                          onTap: () => setState(() => _isCameraView = !_isCameraView),
+                                                          child: Container(
+                                                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                                            decoration: BoxDecoration(
+                                                              color: _isCameraView
+                                                                  ? CSAppColors.primary.withValues(alpha: 0.16)
+                                                                  : CSAppColors.surface,
+                                                              borderRadius: BorderRadius.circular(999),
+                                                              border: Border.all(
+                                                                color: _isCameraView
+                                                                    ? CSAppColors.primary
+                                                                    : CSAppColors.border,
+                                                              ),
+                                                            ),
+                                                            child: Row(
+                                                              mainAxisSize: MainAxisSize.min,
+                                                              children: [
+                                                                Icon(
+                                                                  _isCameraView
+                                                                      ? Icons.videocam_rounded
+                                                                      : Icons.event_seat_rounded,
+                                                                  size: 12,
+                                                                  color: _isCameraView
+                                                                      ? CSAppColors.primary
+                                                                      : CSAppColors.muted,
+                                                                ),
+                                                                const SizedBox(width: 4),
+                                                                Text(
+                                                                  _isCameraView ? 'Góc Camera' : 'Góc Khán giả',
+                                                                  style: TextStyle(
+                                                                    fontSize: 10,
+                                                                    fontWeight: FontWeight.w700,
+                                                                    color: _isCameraView
+                                                                        ? CSAppColors.primary
+                                                                        : CSAppColors.textPrimary,
+                                                                  ),
+                                                                ),
+                                                              ],
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ],
                                                     ),
+                                                    const SizedBox(height: 8),
+                                                    CSSeatMap(
+                                                      roomId: roomId,
+                                                      showWarnings: true,
+                                                      fitToWidth: true,
+                                                      cameraView: _isCameraView,
+                                                    warningSeats: redSeats,
+                                                    missingSeats: amberSeats,
+                                                    onSeatTapped: (tappedSeat) async {
+                                                      final matchedWarning =
+                                                          alertByNormSeat[_normSeatKey(tappedSeat)];
+                                                      if (matchedWarning != null) {
+                                                        final res = await Navigator.push(
+                                                          context,
+                                                          MaterialPageRoute(
+                                                            builder: (_) => CSWarningDetailScreen(
+                                                              alertId: matchedWarning['id'] ?? 1,
+                                                              alertData: matchedWarning,
+                                                              onResolved: loadAlerts,
+                                                            ),
+                                                          ),
+                                                        );
+                                                        if (res == true) loadAlerts();
+                                                      } else {
+                                                        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+                                                        ScaffoldMessenger.of(context).showSnackBar(
+                                                          SnackBar(
+                                                            content: Text(
+                                                              'Ghế $tappedSeat không có cảnh báo vi phạm.',
+                                                            ),
+                                                            duration: const Duration(seconds: 1),
+                                                          ),
+                                                        );
+                                                      }
+                                                    },
                                                   ),
                                                 ],
                                               ),
-                                            );
-                                          }).toList(),
-                                        ),
+                                            ),
+                                          );
+                                        },
                                       ),
 
                                       if ((first['vip_seat_hopping'] as List?)?.isNotEmpty ?? false)
@@ -621,6 +779,31 @@ class CSWarningScreenState extends State<CSWarningScreen> {
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildMiniLegendDot(Color color, String label) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 10,
+          height: 10,
+          decoration: BoxDecoration(
+            color: color,
+            borderRadius: BorderRadius.circular(3),
+          ),
+        ),
+        const SizedBox(width: 4),
+        Text(
+          label,
+          style: TextStyle(
+            fontSize: 10.5,
+            fontWeight: FontWeight.w700,
+            color: CSAppColors.textSecondary,
+          ),
+        ),
+      ],
     );
   }
 

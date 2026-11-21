@@ -1101,13 +1101,10 @@
 
     function onSeatsTextInput() {
       const val = document.getElementById('seatsInput').value;
-      const raw = val.split(/[,;\s\n]+/);
+      const matches = val.match(/[a-zA-Z]+\s*\d+/g) || [];
       selectedSeats.clear();
-      raw.forEach(s => {
-        let clean = s.trim().toUpperCase();
-        if (clean.length === 2 && clean[1] >= '1' && clean[1] <= '9') {
-          clean = clean[0] + '0' + clean[1]; // A1 -> A01
-        }
+      matches.forEach(s => {
+        const clean = normalizeSeatCode(s);
         if (clean.length >= 2) selectedSeats.add(clean);
       });
       updateSeatMapHighlights();
@@ -1144,11 +1141,18 @@
     const VIP_ROWS = new Set(["F", "G", "H", "I", "J"]);
 
     function normalizeSeatCode(seat) {
-      let clean = String(seat || "").trim().toUpperCase();
-      if (clean.length === 2 && clean[1] >= '0' && clean[1] <= '9') {
-        clean = clean[0] + '0' + clean[1];
+      const clean = String(seat || "").trim();
+      const m = clean.match(/^([a-zA-Z]+)\s*(\d+)$/);
+      if (m) {
+        return m[1].toUpperCase() + String(parseInt(m[2], 10)).padStart(2, '0');
       }
-      return clean;
+      return clean.toUpperCase();
+    }
+
+    function normalizeRoomId(room) {
+      const r = String(room || "").trim().toLowerCase().replace("seats_config_", "");
+      if (/^\d+$/.test(r)) return "room" + r;
+      return r;
     }
 
     function getSeatTier(seat) {
@@ -1243,7 +1247,7 @@
     }
 
     function signTicketQR(room, show, ticket, seat) {
-      const cleanRoom = String(room || "").replace("seats_config_", "").trim();
+      const cleanRoom = normalizeRoomId(room);
       const cleanShow = String(show || "").trim();
       const cleanTicket = String(ticket || "").trim();
       const cleanSeat = normalizeSeatCode(seat);
@@ -1466,6 +1470,9 @@
       try {
         const res = await fetch('http://127.0.0.1:8000/api/v1/sync_tickets', {
           method: 'POST',
+          headers: {
+            'X-Camera-Key': 'CINESIGHT_CAM_SECURE_2026'
+          },
           body: formData
         });
         const data = await res.json();

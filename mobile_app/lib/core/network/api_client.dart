@@ -13,15 +13,25 @@ class ApiClient {
   static const String qrHmacSecret = 'CINESIGHT_QR_HMAC_2026_SECRET_KEY';
   static const Set<String> vipRows = {'F', 'G', 'H', 'I', 'J'};
 
-  /// Chuẩn hóa mã ghế (A1 -> A01)
+  /// Chuẩn hóa mã ghế (A1 -> A01, 'g9' -> 'G09', 'C 4' -> 'C04', 'f12' -> 'F12')
   static String normalizeSeatCode(String seat) {
-    final clean = seat.trim().toUpperCase();
-    if (clean.length == 2 &&
-        clean.codeUnitAt(1) >= 48 &&
-        clean.codeUnitAt(1) <= 57) {
-      return '${clean[0]}0${clean[1]}';
+    final clean = seat.trim();
+    final match = RegExp(r'^([a-zA-Z]+)\s*(\d+)$').firstMatch(clean);
+    if (match != null) {
+      final row = match.group(1)!.toUpperCase();
+      final num = int.tryParse(match.group(2)!) ?? 0;
+      return '$row${num.toString().padLeft(2, '0')}';
     }
-    return clean;
+    return clean.toUpperCase();
+  }
+
+  /// Chuẩn hóa mã phòng ('ROOM1' / '1' / 'seats_config_room1' -> 'room1') khớp security.py
+  static String normalizeRoomId(String room) {
+    final r = room.trim().toLowerCase().replaceAll('seats_config_', '');
+    if (r.isNotEmpty && RegExp(r'^\d+$').hasMatch(r)) {
+      return 'room$r';
+    }
+    return r;
   }
 
   /// Xác định hạng ghế: VIP (hàng F, G, H, I, J) hoặc STANDARD (hàng A..E, K, L)
@@ -38,7 +48,7 @@ class ApiClient {
     required String ticket,
     required String seat,
   }) {
-    final cleanRoom = room.replaceAll('seats_config_', '').trim();
+    final cleanRoom = normalizeRoomId(room);
     final cleanShow = show.trim();
     final cleanTicket = ticket.trim();
     final cleanSeat = normalizeSeatCode(seat);

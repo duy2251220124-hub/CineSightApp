@@ -33,6 +33,9 @@ class TestSeatMapperAndSecurity(unittest.TestCase):
         self.assertEqual(to_show_id("27/10/2026", "8:30"), "2026-10-27T08:30")
         self.assertEqual(normalize_seat(" a 5 "), "A05")
         self.assertEqual(normalize_seat("b12"), "B12")
+        self.assertEqual(normalize_seat("g9"), "G09")
+        self.assertEqual(normalize_seat("C 4"), "C04")
+        self.assertEqual(normalize_seat("f12"), "F12")
 
         fake_polygons = {
             "A01": [[100, 100], [200, 100], [200, 200], [100, 200]],
@@ -66,6 +69,35 @@ class TestSeatMapperAndSecurity(unittest.TestCase):
         tampered = tok[:-4] + "abcd"
         self.assertIsNone(verify_token(tampered, now=1_700_000_100))
         self.assertIsNone(verify_token("invalid.token.format"))
+
+    def test_3_two_class_bag_suppression_and_couple_recovery(self):
+        """Kiểm thử Khử Balo theo lớp 2-class (head vs bag), bảo toàn trẻ em/người hói và phục hồi cặp đôi G01/G02."""
+        from seat_mapper import suppress_bag_overlapping_heads
+
+        # 1. Balo lớp 1 (bag) phủ chồng lên dự đoán giả lớp 0 (head) -> loại bỏ head giả, giữ nguyên đầu người thật ngồi phía trên balo để trên đùi
+        heads = [
+            (100.0, 100.0, 145.0, 145.0, 0.78),  # Đầu người thật ngồi ở trên
+            (205.0, 145.0, 245.0, 185.0, 0.48),  # Dự đoán giả trên balo đặt ở ghế trống bên cạnh
+        ]
+        bags = [
+            (100.0, 155.0, 150.0, 210.0, 0.82),  # Balo ôm trên đùi người thật (nằm bên dưới đầu -> không chồng lên đầu)
+            (198.0, 138.0, 252.0, 208.0, 0.74),  # Balo đặt trên ghế trống (chứa trọn dự đoán giả head)
+        ]
+        clean_heads = suppress_bag_overlapping_heads(heads, bags)
+        self.assertEqual(len(clean_heads), 1)
+        self.assertAlmostEqual(clean_heads[0][0], 100.0)
+
+        # 2. Bảo toàn trẻ em ngồi thấp (E03) & người hói (D11), đồng thời phục hồi cặp đôi ngồi sát biên (G01/G02)
+        seats_cfg = {
+            "E03": [[720, 420], [780, 420], [780, 500], [720, 500]],
+            "G01": [[636, 272], [687, 272], [687, 334], [636, 334]],
+            "G02": [[693, 273], [745, 273], [745, 338], [693, 338]],
+        }
+        child_e03 = (750.0, 476.0, 0.34, 34.0, 35.0)     # Trẻ em ngồi thấp ở E03 -> PHẢI GIỮ
+        person_g02 = (718.0, 289.0, 0.75, 34.0, 36.0)    # Khách ở G02
+        couple_g01 = (698.0, 288.0, 0.42, 34.0, 35.0)    # Khách ở G01 nghiêng đầu sát biên trái G02 -> PHẢI PHỤC HỒI G01
+        tap_b = process_ai_detections([child_e03, person_g02, couple_g01], seats_cfg)
+        self.assertEqual(tap_b, {"E03", "G01", "G02"})
 
 
 class TestApiAndStrictRules(unittest.TestCase):
@@ -612,7 +644,7 @@ class TestApiAndStrictRules(unittest.TestCase):
             self.assertTrue(verify_ticket_qr_signature(valid_room, valid_show, "TICK-TEST-F01", "F01", sig_ok))
             self.assertFalse(verify_ticket_qr_signature(valid_room, valid_show, "TICK-TEST-F01", "F01", "0000deadbeef0000"))
 
-            # Gửi 1 vé chữ ký giả lên /api/v1/sync_tickets -> bị chặn và sinh cảnh báo forged_ticket
+            # Gửi 1 vé chữ ký giả và 1 vé bỏ trống chữ ký lên /api/v1/sync_tickets -> bị chặn cả hai và sinh cảnh báo forged_ticket
             res_forged = self.client.post(
                 "/api/v1/sync_tickets",
                 data={
@@ -620,7 +652,8 @@ class TestApiAndStrictRules(unittest.TestCase):
                     "show_id": valid_show,
                     "device_id": "dev_hacker",
                     "scanned_tickets": json.dumps([
-                        {"ticket": "TICK-FORGED-99", "seat": "H09", "sig": "bad_signature_123"}
+                        {"ticket": "TICK-FORGED-99", "seat": "H09", "sig": "bad_signature_123"},
+                        {"ticket": "TICK-EMPTY-SIG-98", "seat": "H10", "sig": ""},
                     ]),
                 },
                 headers={"Authorization": f"Bearer {staff_token}"},
@@ -628,7 +661,9 @@ class TestApiAndStrictRules(unittest.TestCase):
             self.assertEqual(res_forged.status_code, 200)
             forged_body = res_forged.json()
             self.assertTrue(forged_body["has_forged"])
+            self.assertEqual(len(forged_body["forged_tickets"]), 2)
             self.assertNotIn("H09", get_seats(valid_room, valid_show))
+            self.assertNotIn("H10", get_seats(valid_room, valid_show))
 
             # Lỗi 1.2: Quét trùng vé qua 2 thiết bị Offline (dev_gate_1 và dev_gate_2)
             sig_f02 = sign_ticket_qr(valid_room, valid_show, "TICK-DUP-F02", "F02")

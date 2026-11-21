@@ -107,14 +107,28 @@ class _CSSettingsScreenState extends State<CSSettingsScreen> {
 
     showModalBottomSheet(
       context: context,
-      backgroundColor: sheetBg,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
+      useRootNavigator: true,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
       builder: (sheetCtx) {
-        return SafeArea(
-          child: Padding(
+        final bottomInset = MediaQuery.of(sheetCtx).viewPadding.bottom;
+        return Padding(
+          // Đẩy toàn bộ khung hộp thoại cao lên trên thanh điều hướng dưới (98px)
+          padding: EdgeInsets.fromLTRB(12, 0, 12, 98 + bottomInset),
+          child: Container(
             padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
+            decoration: BoxDecoration(
+              color: sheetBg,
+              borderRadius: BorderRadius.circular(24),
+              border: Border.all(color: CSAppColors.border, width: 1.2),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.28),
+                  blurRadius: 24,
+                  offset: const Offset(0, 8),
+                ),
+              ],
+            ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [

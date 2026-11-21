@@ -5,9 +5,13 @@ class CSSeatMap extends StatelessWidget {
   final String roomId;
   final bool showWarnings;
   final bool selectionMode;
+  final bool fitToWidth;
+  final bool cameraView;
+  final String? highlightedSeat;
   final List<String> ignoredSeats;
   final List<String> occupiedSeats;
   final List<String> warningSeats;
+  final List<String> missingSeats;
   final List<String> brokenSeats;
   final Set<String> selectedSeats;
   final Set<String> reportedSeats;
@@ -18,9 +22,13 @@ class CSSeatMap extends StatelessWidget {
     this.roomId = 'room1',
     this.showWarnings = false,
     this.selectionMode = false,
+    this.fitToWidth = false,
+    this.cameraView = false,
+    this.highlightedSeat,
     this.ignoredSeats = const [],
     this.occupiedSeats = const [],
     this.warningSeats = const [],
+    this.missingSeats = const [],
     this.brokenSeats = const [],
     this.selectedSeats = const {},
     this.reportedSeats = const {},
@@ -45,13 +53,18 @@ class CSSeatMap extends StatelessWidget {
 
   bool _isEmptySeat(String seat) {
     if (_hasSeat(ignoredSeats, seat)) {
-      return !(_hasSeat(occupiedSeats, seat) || _hasSeat(warningSeats, seat));
+      return !(_hasSeat(occupiedSeats, seat) ||
+          _hasSeat(warningSeats, seat) ||
+          _hasSeat(missingSeats, seat));
     }
     if (selectionMode && _hasSeat(selectedSeats, seat)) return false;
     if (_hasSeat(brokenSeats, seat) || _hasSeat(reportedSeats, seat)) {
       return false;
     }
-    if (showWarnings && _hasSeat(warningSeats, seat)) return false;
+    if (showWarnings &&
+        (_hasSeat(warningSeats, seat) || _hasSeat(missingSeats, seat))) {
+      return false;
+    }
     if (_hasSeat(occupiedSeats, seat)) return false;
     return true;
   }
@@ -68,14 +81,16 @@ class CSSeatMap extends StatelessWidget {
       return CSAppColors.warning;
     }
 
-    // Ghế hỏng / sự cố luôn hiển thị màu cam
-    if (_hasSeat(brokenSeats, seat) || _hasSeat(reportedSeats, seat)) {
-      return CSAppColors.warning;
-    }
-
-    // Ghế cảnh báo AI
+    // Ghế cảnh báo AI đỏ (ngồi không vé / quét trùng / vé giả)
     if (showWarnings && _hasSeat(warningSeats, seat)) {
       return CSAppColors.danger;
+    }
+
+    // Ghế cảnh báo vắng khách (có vé nhưng trống) hoặc báo hỏng -> màu cam/vàng
+    if ((showWarnings && _hasSeat(missingSeats, seat)) ||
+        _hasSeat(brokenSeats, seat) ||
+        _hasSeat(reportedSeats, seat)) {
+      return CSAppColors.warning;
     }
 
     // Ghế đã soát vé hợp lệ
@@ -103,7 +118,10 @@ class CSSeatMap extends StatelessWidget {
 
   Widget _buildSeatTile(String seat) {
     final isSelected = selectionMode && _hasSeat(selectedSeats, seat);
+    final isHighlighted =
+        highlightedSeat != null && _normalize(highlightedSeat!) == _normalize(seat);
     final isEmpty = _isEmptySeat(seat);
+    final tileColor = _seatColor(seat);
     return GestureDetector(
       onTap: onSeatTapped != null ? () => onSeatTapped!(seat) : null,
       child: AnimatedContainer(
@@ -113,12 +131,23 @@ class CSSeatMap extends StatelessWidget {
         margin: const EdgeInsets.symmetric(horizontal: 1.5),
         alignment: Alignment.center,
         decoration: BoxDecoration(
-          color: _seatColor(seat),
+          color: tileColor,
           borderRadius: BorderRadius.circular(4),
           border: Border.all(
-            color: isSelected ? CSAppColors.primary : CSAppColors.border,
-            width: isSelected ? 2 : 1,
+            color: isHighlighted
+                ? Colors.amberAccent
+                : (isSelected ? CSAppColors.primary : CSAppColors.border),
+            width: isHighlighted ? 2.5 : (isSelected ? 2 : 1),
           ),
+          boxShadow: isHighlighted
+              ? [
+                  BoxShadow(
+                    color: tileColor.withValues(alpha: 0.7),
+                    blurRadius: 8,
+                    spreadRadius: 1.5,
+                  ),
+                ]
+              : null,
         ),
         child: Text(
           seat,
@@ -149,69 +178,50 @@ class CSSeatMap extends StatelessWidget {
   }
 
   Widget _buildRow(String row, double slotW) {
+    List<Widget> rowChildren;
     if (row == 'A') {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 2.5),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _buildRowLabel('A'),
-            SizedBox(width: slotW), // Col 1 (spacer for L1)
-            SizedBox(width: slotW), // Col 2 (spacer for seat 1)
-            for (int i = 8; i >= 1; i--) _buildSeatTile('A$i'), // Cols 3-10
-            SizedBox(width: slotW * 6), // Cols 11-16
-            _buildRowLabel('A'),
-          ],
-        ),
-      );
+      rowChildren = [
+        _buildRowLabel('A'),
+        SizedBox(width: slotW), // Col 1 (spacer for L1)
+        SizedBox(width: slotW), // Col 2 (spacer for seat 1)
+        for (int i = 8; i >= 1; i--) _buildSeatTile('A$i'), // Cols 3-10
+        SizedBox(width: slotW * 6), // Cols 11-16
+        _buildRowLabel('A'),
+      ];
+    } else if (row == 'K') {
+      rowChildren = [
+        _buildRowLabel('K'),
+        SizedBox(width: slotW), // Col 1 (spacer for L1)
+        for (int i = 13; i >= 3; i--) _buildSeatTile('K$i'), // Cols 2-12
+        SizedBox(
+          width: slotW * 2,
+        ), // Cols 13-14 (ô trống thẳng hàng L4, L3 - BỎ LỐI ĐI)
+        _buildSeatTile('K2'), // Col 15
+        _buildSeatTile('K1'), // Col 16
+        _buildRowLabel('K'),
+      ];
+    } else if (row == 'L') {
+      rowChildren = [
+        _buildRowLabel('L'),
+        for (int i = 16; i >= 1; i--) _buildSeatTile('L$i'),
+        _buildRowLabel('L'),
+      ];
+    } else {
+      // Các hàng từ B đến J: 11 ghế mỗi hàng
+      rowChildren = [
+        _buildRowLabel(row),
+        SizedBox(width: slotW), // Col 1 (spacer for L1)
+        for (int i = 11; i >= 1; i--) _buildSeatTile('$row$i'), // Cols 2-12
+        SizedBox(width: slotW * 4), // Cols 13-16 (spacers)
+        _buildRowLabel(row),
+      ];
     }
 
-    if (row == 'K') {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 2.5),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _buildRowLabel('K'),
-            SizedBox(width: slotW), // Col 1 (spacer for L1)
-            for (int i = 13; i >= 3; i--) _buildSeatTile('K$i'), // Cols 2-12
-            SizedBox(
-              width: slotW * 2,
-            ), // Cols 13-14 (ô trống thẳng hàng L4, L3 - BỎ LỐI ĐI)
-            _buildSeatTile('K2'), // Col 15
-            _buildSeatTile('K1'), // Col 16
-            _buildRowLabel('K'),
-          ],
-        ),
-      );
-    }
-
-    if (row == 'L') {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 2.5),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _buildRowLabel('L'),
-            for (int i = 16; i >= 1; i--) _buildSeatTile('L$i'),
-            _buildRowLabel('L'),
-          ],
-        ),
-      );
-    }
-
-    // Các hàng từ B đến J: 11 ghế mỗi hàng
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2.5),
       child: Row(
         mainAxisSize: MainAxisSize.min,
-        children: [
-          _buildRowLabel(row),
-          SizedBox(width: slotW), // Col 1 (spacer for L1)
-          for (int i = 11; i >= 1; i--) _buildSeatTile('$row$i'), // Cols 2-12
-          SizedBox(width: slotW * 4), // Cols 13-16 (spacers)
-          _buildRowLabel(row),
-        ],
+        children: cameraView ? rowChildren.reversed.toList() : rowChildren,
       ),
     );
   }
@@ -221,17 +231,19 @@ class CSSeatMap extends StatelessWidget {
     final int leftSpacers = (row == 'A') ? 4 : ((row == 'J') ? 0 : 2);
     final int rightSpacers = (row == 'A') ? 4 : ((row == 'J') ? 0 : 3);
 
+    final rowChildren = [
+      _buildRowLabel(row),
+      if (leftSpacers > 0) SizedBox(width: slotW * leftSpacers),
+      for (int i = 1; i <= count; i++) _buildSeatTile('$row$i'),
+      if (rightSpacers > 0) SizedBox(width: slotW * rightSpacers),
+      _buildRowLabel(row),
+    ];
+
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2.5),
       child: Row(
         mainAxisSize: MainAxisSize.min,
-        children: [
-          _buildRowLabel(row),
-          if (leftSpacers > 0) SizedBox(width: slotW * leftSpacers),
-          for (int i = 1; i <= count; i++) _buildSeatTile('$row$i'),
-          if (rightSpacers > 0) SizedBox(width: slotW * rightSpacers),
-          _buildRowLabel(row),
-        ],
+        children: cameraView ? rowChildren.reversed.toList() : rowChildren,
       ),
     );
   }
@@ -240,96 +252,171 @@ class CSSeatMap extends StatelessWidget {
   Widget build(BuildContext context) {
     final isRoom3 =
         roomId.toLowerCase().contains('room3') || roomId.contains('3');
-    final rows = isRoom3
+    final baseRows = isRoom3
         ? ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J']
         : ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L'];
+    final rows = cameraView ? baseRows.reversed.toList() : baseRows;
     const seatW = 28.0;
     const seatMargin = 1.5;
     const slotW = seatW + (seatMargin * 2); // 31.0
     final totalRowWidth = (20.0 * 2) + (slotW * (isRoom3 ? 18 : 16));
 
-    return Column(
-      children: [
-        Container(
-          width: 260,
-          height: 12,
-          decoration: BoxDecoration(
-            border: const Border(
-              top: BorderSide(color: CSAppColors.primary, width: 2),
-            ),
-            borderRadius: BorderRadius.circular(50),
-          ),
+    final entranceRow = Padding(
+      padding: EdgeInsets.only(bottom: cameraView ? 0 : 6, top: cameraView ? 6 : 0),
+      child: SizedBox(
+        width: totalRowWidth,
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: cameraView
+              ? [
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.south_west,
+                        size: 15,
+                        color: CSAppColors.muted,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        'LỐI RA',
+                        style: TextStyle(
+                          color: CSAppColors.muted,
+                          fontSize: 9,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const Row(
+                    children: [
+                      Text(
+                        'LỐI VÀO',
+                        style: TextStyle(
+                          color: CSAppColors.primary,
+                          fontSize: 9,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      SizedBox(width: 4),
+                      Icon(
+                        Icons.subdirectory_arrow_left,
+                        size: 15,
+                        color: CSAppColors.primary,
+                      ),
+                    ],
+                  ),
+                ]
+              : [
+                  const Row(
+                    children: [
+                      Icon(
+                        Icons.subdirectory_arrow_right,
+                        size: 15,
+                        color: CSAppColors.primary,
+                      ),
+                      SizedBox(width: 4),
+                      Text(
+                        'LỐI VÀO',
+                        style: TextStyle(
+                          color: CSAppColors.primary,
+                          fontSize: 9,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ],
+                  ),
+                  Row(
+                    children: [
+                      Text(
+                        'LỐI RA',
+                        style: TextStyle(
+                          color: CSAppColors.muted,
+                          fontSize: 9,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Icon(
+                        Icons.north_east,
+                        size: 15,
+                        color: CSAppColors.muted,
+                      ),
+                    ],
+                  ),
+                ],
         ),
+      ),
+    );
+
+    final mapGrid = Column(
+      children: [
+        if (!cameraView) entranceRow,
+        ...rows.map(
+          (row) =>
+              isRoom3 ? _buildRoom3Row(row, slotW) : _buildRow(row, slotW),
+        ),
+        if (cameraView) entranceRow,
+      ],
+    );
+
+    final screenBanner = Column(
+      children: [
+        if (!cameraView)
+          Container(
+            width: 240,
+            height: 10,
+            decoration: BoxDecoration(
+              border: const Border(
+                top: BorderSide(color: CSAppColors.primary, width: 2),
+              ),
+              borderRadius: BorderRadius.circular(50),
+            ),
+          ),
         Text(
-          'MÀN HÌNH CHIẾU / SCREEN',
+          cameraView
+              ? 'VỊ TRÍ CAMERA / MÀN HÌNH (GÓC NHÌN CCTV)'
+              : 'MÀN HÌNH CHIẾU / SCREEN',
           style: TextStyle(
-            color: CSAppColors.muted,
+            color: cameraView ? CSAppColors.primary : CSAppColors.muted,
             fontSize: 9,
             fontWeight: FontWeight.bold,
           ),
         ),
-        const SizedBox(height: 14),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Column(
-            children: [
-              // Thanh Lối vào & Lối ra chuẩn theo sơ đồ camera
-              Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: SizedBox(
-                  width: totalRowWidth,
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Row(
-                        children: [
-                          Icon(
-                            Icons.subdirectory_arrow_right,
-                            size: 15,
-                            color: CSAppColors.primary,
-                          ),
-                          SizedBox(width: 4),
-                          Text(
-                            'LỐI VÀO',
-                            style: TextStyle(
-                              color: CSAppColors.primary,
-                              fontSize: 9,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ],
-                      ),
-                      Row(
-                        children: [
-                          Text(
-                            'LỐI RA',
-                            style: TextStyle(
-                              color: CSAppColors.muted,
-                              fontSize: 9,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                          Icon(
-                            Icons.north_east,
-                            size: 15,
-                            color: CSAppColors.muted,
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
+        if (cameraView)
+          Container(
+            width: 240,
+            height: 10,
+            decoration: BoxDecoration(
+              border: const Border(
+                bottom: BorderSide(color: CSAppColors.primary, width: 2),
               ),
-              ...rows.map(
-                (row) => isRoom3
-                    ? _buildRoom3Row(row, slotW)
-                    : _buildRow(row, slotW),
-              ),
-            ],
+              borderRadius: BorderRadius.circular(50),
+            ),
           ),
-        ),
-        const SizedBox(height: 10),
+      ],
+    );
+
+    return Column(
+      children: [
+        if (!cameraView) ...[
+          screenBanner,
+          const SizedBox(height: 10),
+        ],
+        if (fitToWidth)
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: mapGrid,
+          )
+        else
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: mapGrid,
+          ),
+        if (cameraView) ...[
+          const SizedBox(height: 8),
+          screenBanner,
+        ],
+        const SizedBox(height: 8),
       ],
     );
   }

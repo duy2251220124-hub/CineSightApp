@@ -128,6 +128,13 @@ def _require_showtime_exists(cursor, room_id: str, show_id: str) -> str:
 
 def init_db():
     conn = _connect()
+    try:
+        _run_init_db(conn)
+    finally:
+        conn.close()
+
+
+def _run_init_db(conn):
     cursor = conn.cursor()
     now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
@@ -141,13 +148,42 @@ def init_db():
             created_at TEXT NOT NULL
         )
     """)
+    room_cols = [row[1] for row in cursor.execute("PRAGMA table_info(rooms)").fetchall()]
+    if "status" not in room_cols:
+        cursor.execute("ALTER TABLE rooms ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+    if "sound_system" not in room_cols:
+        cursor.execute("ALTER TABLE rooms ADD COLUMN sound_system TEXT NOT NULL DEFAULT 'Dolby Digital 7.1'")
+    if "description" not in room_cols:
+        cursor.execute("ALTER TABLE rooms ADD COLUMN description TEXT DEFAULT ''")
+    if "camera_source" not in room_cols:
+        cursor.execute("ALTER TABLE rooms ADD COLUMN camera_source TEXT DEFAULT ''")
+    if "updated_at" not in room_cols:
+        cursor.execute("ALTER TABLE rooms ADD COLUMN updated_at TEXT NULL")
+
     for idx in range(1, 5):
         seats_cnt = 132 if idx == 3 else 136
         cursor.execute(
-            "INSERT OR IGNORE INTO rooms (id, name, total_seats, screen_type, is_active, created_at) VALUES (?, ?, ?, '2D Standard', 1, ?)",
-            (f"room{idx}", f"Phòng chiếu {idx}", seats_cnt, now_iso),
+            "INSERT OR IGNORE INTO rooms (id, name, total_seats, screen_type, is_active, status, sound_system, created_at) VALUES (?, ?, ?, '2D Standard', 1, 'active', 'Dolby Digital 7.1', ?)",
+            (f"room{idx}", f"Phòng chiếu số {idx}", seats_cnt, now_iso),
         )
-    cursor.execute("UPDATE rooms SET total_seats = 132 WHERE id = 'room3' AND total_seats != 132")
+    cursor.execute("UPDATE rooms SET status = 'active' WHERE status IS NULL OR status = ''")
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS room_seats (
+            room_id TEXT NOT NULL,
+            seat_id TEXT NOT NULL,
+            row_label TEXT NOT NULL,
+            seat_number INTEGER NOT NULL,
+            col_index INTEGER NOT NULL DEFAULT 0,
+            seat_tier TEXT NOT NULL DEFAULT 'STANDARD',
+            status TEXT NOT NULL DEFAULT 'active',
+            note TEXT DEFAULT '',
+            updated_at TEXT NULL,
+            PRIMARY KEY (room_id, seat_id),
+            FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_room_seats_room ON room_seats(room_id)")
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS movies (
@@ -170,6 +206,25 @@ def init_db():
             updated_at TEXT NOT NULL
         )
     """)
+    movie_cols = [row[1] for row in cursor.execute("PRAGMA table_info(movies)").fetchall()]
+    if "genres" not in movie_cols:
+        cursor.execute("ALTER TABLE movies ADD COLUMN genres TEXT DEFAULT ''")
+    if "age_rating" not in movie_cols:
+        cursor.execute("ALTER TABLE movies ADD COLUMN age_rating TEXT DEFAULT 'P'")
+    if "format_type" not in movie_cols:
+        cursor.execute("ALTER TABLE movies ADD COLUMN format_type TEXT DEFAULT '2D Phụ đề'")
+    if "overview" not in movie_cols:
+        cursor.execute("ALTER TABLE movies ADD COLUMN overview TEXT DEFAULT ''")
+    if "vote_average" not in movie_cols:
+        cursor.execute("ALTER TABLE movies ADD COLUMN vote_average REAL DEFAULT 0.0")
+    if "original_language" not in movie_cols:
+        cursor.execute("ALTER TABLE movies ADD COLUMN original_language TEXT DEFAULT ''")
+    if "end_date" not in movie_cols:
+        cursor.execute("ALTER TABLE movies ADD COLUMN end_date TEXT NULL")
+    if "priority_tier" not in movie_cols:
+        cursor.execute("ALTER TABLE movies ADD COLUMN priority_tier TEXT DEFAULT 'standard'")
+    if "notes" not in movie_cols:
+        cursor.execute("ALTER TABLE movies ADD COLUMN notes TEXT DEFAULT ''")
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS showtimes (
@@ -186,6 +241,15 @@ def init_db():
             UNIQUE (room_id, show_id)
         )
     """)
+    show_cols = [row[1] for row in cursor.execute("PRAGMA table_info(showtimes)").fetchall()]
+    if "format_type" not in show_cols:
+        cursor.execute("ALTER TABLE showtimes ADD COLUMN format_type TEXT NULL")
+    if "scheduling_source" not in show_cols:
+        cursor.execute("ALTER TABLE showtimes ADD COLUMN scheduling_source TEXT DEFAULT 'auto'")
+    if "edit_reason" not in show_cols:
+        cursor.execute("ALTER TABLE showtimes ADD COLUMN edit_reason TEXT NULL")
+    if "updated_at" not in show_cols:
+        cursor.execute("ALTER TABLE showtimes ADD COLUMN updated_at TEXT NULL")
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS tickets (
@@ -355,8 +419,8 @@ def init_db():
 
     # Insert default config if not exists
     cursor.execute("INSERT OR IGNORE INTO configs (key, value) VALUES ('capacity_threshold', '0')")
+    _seed_room_seats_if_empty(cursor, now_iso)
     conn.commit()
-    conn.close()
 
 def save_tickets(
     room_id: str,
@@ -364,7 +428,7 @@ def save_tickets(
     tickets: list,
     scanned_by_id: int = None,
     device_id: str = None,
-    require_signature: bool = False,
+    require_signature: bool = True,
 ) -> dict:
     """Lưu danh sách vé đã soát (Tập A) kèm kiểm tra:
     - Chữ ký số HMAC-SHA256 (`sig`) chống vé giả mạo (Lỗi 1.1).
@@ -492,53 +556,61 @@ def save_tickets(
 def get_seats(room_id: str, show_id: str) -> set:
     clean_room = _normalize_room_id(room_id) or room_id
     conn = _connect()
-    cursor = conn.cursor()
-    cursor.execute("SELECT seat_id FROM tickets WHERE room_id = ? AND show_id = ?", (clean_room, show_id))
-    rows = cursor.fetchall()
-    conn.close()
-    return {row[0] for row in rows}
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT seat_id FROM tickets WHERE room_id = ? AND show_id = ?", (clean_room, show_id))
+        rows = cursor.fetchall()
+        return {row[0] for row in rows}
+    finally:
+        conn.close()
+
 
 def get_tickets_list(room_id: str, show_id: str = None):
     clean_room = _normalize_room_id(room_id) or room_id
     conn = _connect()
     conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    if show_id and show_id not in ("undefined", "null", ""):
-        cursor.execute("SELECT * FROM tickets WHERE room_id = ? AND show_id = ?", (clean_room, show_id))
-    else:
-        cursor.execute("SELECT * FROM tickets WHERE room_id = ?", (clean_room,))
-    rows = cursor.fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+    try:
+        cursor = conn.cursor()
+        if show_id and show_id not in ("undefined", "null", ""):
+            cursor.execute("SELECT * FROM tickets WHERE room_id = ? AND show_id = ?", (clean_room, show_id))
+        else:
+            cursor.execute("SELECT * FROM tickets WHERE room_id = ?", (clean_room,))
+        rows = cursor.fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
 
 
 def clear_tickets(room_id: str = None, show_id: str = None):
     clean_room = _normalize_room_id(room_id)
     conn = _connect()
-    cursor = conn.cursor()
-    if clean_room and show_id and str(show_id) not in ('undefined', 'null', ''):
-        cursor.execute('DELETE FROM tickets WHERE room_id = ? AND show_id = ?', (clean_room, show_id))
-    elif clean_room and str(clean_room) not in ('undefined', 'null', ''):
-        cursor.execute('DELETE FROM tickets WHERE room_id = ?', (clean_room,))
-    else:
-        cursor.execute('DELETE FROM tickets')
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        if clean_room and show_id and str(show_id) not in ('undefined', 'null', ''):
+            cursor.execute('DELETE FROM tickets WHERE room_id = ? AND show_id = ?', (clean_room, show_id))
+        elif clean_room and str(clean_room) not in ('undefined', 'null', ''):
+            cursor.execute('DELETE FROM tickets WHERE room_id = ?', (clean_room,))
+        else:
+            cursor.execute('DELETE FROM tickets')
+        conn.commit()
+    finally:
+        conn.close()
+
 
 def clear_alerts(room_id: str = None, show_id: str = None):
     clean_room = _normalize_room_id(room_id)
     conn = _connect()
-    cursor = conn.cursor()
-    if clean_room and show_id and str(show_id) not in ('undefined', 'null', ''):
-        cursor.execute('DELETE FROM alerts WHERE room_id = ? AND show_id = ?', (clean_room, show_id))
-    elif clean_room and str(clean_room) not in ('undefined', 'null', ''):
-        cursor.execute('DELETE FROM alerts WHERE room_id = ?', (clean_room,))
-    else:
-        cursor.execute('DELETE FROM alerts')
-    conn.commit()
-    conn.close()
-
-init_db()
+    try:
+        cursor = conn.cursor()
+        if clean_room and show_id and str(show_id) not in ('undefined', 'null', ''):
+            cursor.execute('DELETE FROM alerts WHERE room_id = ? AND show_id = ?', (clean_room, show_id))
+        elif clean_room and str(clean_room) not in ('undefined', 'null', ''):
+            cursor.execute('DELETE FROM alerts WHERE room_id = ?', (clean_room,))
+        else:
+            cursor.execute('DELETE FROM alerts')
+        conn.commit()
+    finally:
+        conn.close()
 
 def save_alerts(room_id: str, show_id: str, alert_type: str, seats: list, details_by_seat: dict = None):
     current_time = datetime.datetime.now().astimezone().isoformat()
@@ -685,15 +757,17 @@ def get_active_alerts(room_id: str = None):
     clean_room = _normalize_room_id(room_id)
     conn = _connect()
     conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    cleanup_finished_showtimes_alerts(cursor)
-    conn.commit()
-    if clean_room:
-        cursor.execute("SELECT * FROM alerts WHERE room_id=? AND resolved=0 ORDER BY timestamp DESC", (clean_room,))
-    else:
-        cursor.execute("SELECT * FROM alerts WHERE resolved=0 ORDER BY timestamp DESC")
-    rows = cursor.fetchall()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cleanup_finished_showtimes_alerts(cursor)
+        conn.commit()
+        if clean_room:
+            cursor.execute("SELECT * FROM alerts WHERE room_id=? AND resolved=0 ORDER BY timestamp DESC", (clean_room,))
+        else:
+            cursor.execute("SELECT * FROM alerts WHERE resolved=0 ORDER BY timestamp DESC")
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
     
     alerts_list = [dict(r) for r in rows]
     # Gắn thêm context (số vé đã quét, số người AI đếm, chùm ghế vi phạm, hạng ghế & VIP Seat Hopping)
@@ -923,32 +997,28 @@ def resolve_room_alerts(
 def get_all_alerts(room_id: str = None, alert_type: str = None, status: str = None):
     conn = _connect()
     conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    
-    query = "SELECT * FROM alerts WHERE 1=1"
-    params = []
-    
-    if room_id and str(room_id).lower() != "all":
-        query += " AND room_id=?"
-        params.append(_normalize_room_id(room_id))
-        
-    if alert_type and str(alert_type).lower() != "all":
-        query += " AND alert_type=?"
-        params.append(alert_type)
-        
-    if status:
-        st_lower = str(status).lower()
-        if st_lower == "active":
-            query += " AND resolved=0"
-        elif st_lower == "resolved":
-            query += " AND resolved=1"
-        
-    query += " ORDER BY timestamp DESC"
-    
-    cursor.execute(query, tuple(params))
-    rows = cursor.fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+    try:
+        cursor = conn.cursor()
+        query = "SELECT * FROM alerts WHERE 1=1"
+        params = []
+        if room_id and str(room_id).lower() != "all":
+            query += " AND room_id=?"
+            params.append(_normalize_room_id(room_id))
+        if alert_type and str(alert_type).lower() != "all":
+            query += " AND alert_type=?"
+            params.append(alert_type)
+        if status:
+            st_lower = str(status).lower()
+            if st_lower == "active":
+                query += " AND resolved=0"
+            elif st_lower == "resolved":
+                query += " AND resolved=1"
+        query += " ORDER BY timestamp DESC"
+        cursor.execute(query, tuple(params))
+        rows = cursor.fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
 
 
 def resolve_alert(
@@ -1656,3 +1726,782 @@ def update_incident_photo(incident_id: int, image_path: str):
         conn.commit()
     finally:
         conn.close()
+
+
+# ==============================================================================
+# QUẢN LÝ PHÒNG CHIẾU & SƠ ĐỒ GHẾ (ROOMS & ROOM_SEATS CRUD)
+# ==============================================================================
+
+import re as _re
+
+VALID_ROOM_STATUSES = ("active", "maintenance", "closed")
+VALID_SEAT_TIERS = ("STANDARD", "VIP", "COUPLE")
+VALID_SEAT_STATUSES = ("active", "maintenance", "disabled")
+_SEATS_CONFIGS_DIR = os.path.join(os.path.dirname(__file__), "seats_configs")
+_CALIBRATION_DIR = os.path.join(os.path.dirname(__file__), "calibration_images")
+
+
+def _parse_seat_code(seat_id: str) -> tuple[str, int, str]:
+    """Tách mã ghế (VD: 'a5' / 'A05') thành (row_label='A', seat_number=5, normalized='A05')."""
+    raw = str(seat_id or "").strip().upper()
+    m = _re.match(r"^([A-Z]+)\s*0*(\d+)$", raw)
+    if not m:
+        raise ValueError(f"Mã ghế không hợp lệ: '{seat_id}'. Ví dụ hợp lệ: A01, B12, L16.")
+    row_lbl = m.group(1)
+    num = int(m.group(2))
+    if num <= 0 or num > 99:
+        raise ValueError(f"Số thứ tự ghế phải nằm trong khoảng 1..99 (nhận: {num}).")
+    return row_lbl, num, f"{row_lbl}{num:02d}"
+
+
+def _compute_default_col_index(room_id: str, row_label: str, seat_number: int, row_max_num: int, room_max_cols: int) -> int:
+    """Tính cột hiển thị 2D chuẩn (Góc nhìn khán giả, đánh số từ trái sang phải giảm dần số ghế)."""
+    rid = str(room_id or "").lower()
+    r = str(row_label or "").upper()
+    if rid == "room3":
+        if r == "A":
+            return 4 + (10 - seat_number)
+        if r in ("B", "C", "D", "E", "F", "G", "H", "I"):
+            return 2 + (13 - seat_number)
+        if r == "J":
+            return 18 - seat_number
+    elif rid in ("room1", "room2", "room4"):
+        if r == "A":
+            return 2 + (8 - seat_number)
+        if r in ("B", "C", "D", "E", "F", "G", "H", "I", "J"):
+            return 1 + (11 - seat_number)
+        if r == "K":
+            if seat_number >= 3:
+                return 1 + (13 - seat_number)
+            # K02 -> col 14, K01 -> col 15 (chừa 2 ô lối đi ở col 12, 13)
+            return 16 - seat_number
+        if r == "L":
+            return 16 - seat_number
+    # Mặc định căn giữa cho các phòng tạo mới hoặc hàng mới
+    left_pad = max(0, (room_max_cols - row_max_num) // 2)
+    return left_pad + (row_max_num - seat_number)
+
+
+def _load_room_polygons(room_id: str) -> dict:
+    clean = _normalize_room_id(room_id)
+    if not clean:
+        return {}
+    path = os.path.join(_SEATS_CONFIGS_DIR, f"seats_config_{clean}.json")
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        return {normalize_seat(k): v for k, v in raw.items()}
+    except Exception:
+        return {}
+
+
+def _save_room_polygons(room_id: str, polygons: dict):
+    clean = _normalize_room_id(room_id)
+    if not clean:
+        return
+    os.makedirs(_SEATS_CONFIGS_DIR, exist_ok=True)
+    path = os.path.join(_SEATS_CONFIGS_DIR, f"seats_config_{clean}.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(polygons, f, indent=4, ensure_ascii=False)
+
+
+def _seed_room_seats_if_empty(cursor, now_iso: str):
+    """Tự động nạp dữ liệu room_seats từ seats_configs/*.json nếu phòng chưa có bản ghi ghế trong SQLite."""
+    rooms = cursor.execute("SELECT id FROM rooms").fetchall()
+    for (rid,) in rooms:
+        cnt = cursor.execute("SELECT COUNT(*) FROM room_seats WHERE room_id = ?", (rid,)).fetchone()[0]
+        if cnt > 0:
+            continue
+        polygons = _load_room_polygons(rid)
+        if not polygons:
+            continue
+        by_row = {}
+        for s_code in polygons.keys():
+            try:
+                rl, num, norm = _parse_seat_code(s_code)
+            except ValueError:
+                continue
+            by_row.setdefault(rl, []).append((num, norm))
+        max_cols = max((len(v) for v in by_row.values()), default=16)
+        if rid == "room3":
+            max_cols = max(max_cols, 18)
+        elif rid in ("room1", "room2", "room4"):
+            max_cols = max(max_cols, 16)
+
+        rows_to_insert = []
+        for rl, items in sorted(by_row.items()):
+            row_max = max(num for num, _ in items)
+            default_tier = "VIP" if rl in ("F", "G", "H", "I", "J") else "STANDARD"
+            for num, norm in sorted(items):
+                col_idx = _compute_default_col_index(rid, rl, num, row_max, max_cols)
+                rows_to_insert.append((rid, norm, rl, num, col_idx, default_tier, "active", "", now_iso))
+
+        if rows_to_insert:
+            cursor.executemany(
+                """
+                INSERT OR IGNORE INTO room_seats
+                (room_id, seat_id, row_label, seat_number, col_index, seat_tier, status, note, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows_to_insert,
+            )
+            cursor.execute("UPDATE rooms SET total_seats = ? WHERE id = ?", (len(rows_to_insert), rid))
+
+
+def get_seat_tier_map(room_id: str) -> dict:
+    """Trả về dict {seat_id: seat_tier} đọc từ bảng room_seats của phòng."""
+    clean = _normalize_room_id(room_id)
+    if not clean:
+        return {}
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT seat_id, seat_tier FROM room_seats WHERE room_id = ?",
+            (clean,),
+        ).fetchall()
+        return {normalize_seat(r[0]): str(r[1] or "STANDARD").upper() for r in rows}
+    except Exception:
+        return {}
+    finally:
+        conn.close()
+
+
+def _refresh_room_total_seats(cursor, room_id: str, now_iso: str):
+    """Cập nhật tổng số ghế (không tính ghế disabled) của phòng trong bảng rooms."""
+    cnt = cursor.execute(
+        "SELECT COUNT(*) FROM room_seats WHERE room_id = ? AND status != 'disabled'",
+        (room_id,),
+    ).fetchone()[0]
+    cursor.execute(
+        "UPDATE rooms SET total_seats = ?, updated_at = ? WHERE id = ?",
+        (int(cnt), now_iso, room_id),
+    )
+    return int(cnt)
+
+
+def get_all_rooms_with_stats() -> list[dict]:
+    """Đọc toàn bộ phòng chiếu từ bảng rooms kèm thống kê ghế thật & trạng thái hiệu chuẩn AI."""
+    conn = _connect()
+    conn.row_factory = sqlite3.Row
+    try:
+        cursor = conn.cursor()
+        rooms_rows = cursor.execute("SELECT * FROM rooms ORDER BY id ASC").fetchall()
+        result = []
+        for r in rooms_rows:
+            rd = dict(r)
+            rid = rd["id"]
+            seat_rows = cursor.execute(
+                "SELECT seat_id, row_label, seat_tier, status FROM room_seats WHERE room_id = ? ORDER BY row_label ASC, seat_number ASC",
+                (rid,),
+            ).fetchall()
+            polygons = _load_room_polygons(rid)
+            poly_keys = set(polygons.keys())
+
+            rows_dict = {}
+            active_seats = 0
+            maintenance_seats = 0
+            disabled_seats = 0
+            vip_seats = 0
+            couple_seats = 0
+            standard_seats = 0
+            calibrated_seats = 0
+
+            for sr in seat_rows:
+                sid = sr["seat_id"]
+                rl = sr["row_label"]
+                st = sr["status"] or "active"
+                tier = (sr["seat_tier"] or "STANDARD").upper()
+                if st != "disabled":
+                    rows_dict[rl] = rows_dict.get(rl, 0) + 1
+                if st == "active":
+                    active_seats += 1
+                elif st == "maintenance":
+                    maintenance_seats += 1
+                else:
+                    disabled_seats += 1
+
+                if st != "disabled":
+                    if tier == "VIP":
+                        vip_seats += 1
+                    elif tier == "COUPLE":
+                        couple_seats += 1
+                    else:
+                        standard_seats += 1
+                    if sid in poly_keys:
+                        calibrated_seats += 1
+
+            total_usable = active_seats + maintenance_seats
+            if total_usable == 0 and polygons:
+                total_usable = len(polygons)
+            has_calib_img = (
+                os.path.exists(os.path.join(_CALIBRATION_DIR, f"{rid}_annotated.jpg"))
+                or os.path.exists(os.path.join(_CALIBRATION_DIR, f"{rid}.jpg"))
+            )
+            status_val = rd.get("status") or ("active" if rd.get("is_active", 1) else "closed")
+            result.append({
+                "room_id": rid,
+                "id": rid,
+                "name": rd["name"],
+                "total_seats": total_usable,
+                "active_seats": active_seats,
+                "maintenance_seats": maintenance_seats,
+                "disabled_seats": disabled_seats,
+                "vip_seats": vip_seats,
+                "couple_seats": couple_seats,
+                "standard_seats": standard_seats,
+                "calibrated_seats": calibrated_seats,
+                "uncalibrated_seats": max(0, total_usable - calibrated_seats),
+                "screen_type": rd.get("screen_type") or "2D Standard",
+                "sound_system": rd.get("sound_system") or "Dolby Digital 7.1",
+                "description": rd.get("description") or "",
+                "camera_source": rd.get("camera_source") or "",
+                "status": status_val,
+                "is_active": status_val == "active",
+                "rows": sorted(rows_dict.keys()),
+                "row_counts": rows_dict,
+                "is_calibrated": has_calib_img and calibrated_seats > 0,
+                "has_calibration_image": has_calib_img,
+                "config_file": f"seats_configs/seats_config_{rid}.json",
+                "created_at": rd.get("created_at"),
+                "updated_at": rd.get("updated_at"),
+            })
+        return result
+    finally:
+        conn.close()
+
+
+def get_room_by_id(room_id: str) -> dict:
+    clean = _normalize_room_id(room_id)
+    if not clean:
+        return None
+    for item in get_all_rooms_with_stats():
+        if item["room_id"] == clean:
+            return item
+    return None
+
+
+def create_room_record(
+    room_id: str,
+    name: str,
+    screen_type: str = "2D Standard",
+    sound_system: str = "Dolby Digital 7.1",
+    description: str = "",
+    status: str = "active",
+    row_spec: list = None,
+) -> dict:
+    """Tạo phòng chiếu mới kèm sơ đồ ghế khởi tạo (row_spec: [{'row': 'A', 'count': 10, 'tier': 'STANDARD'}, ...])."""
+    clean_id = _re.sub(r"[^a-z0-9_]", "", str(room_id or "").strip().lower())
+    if not clean_id:
+        raise ValueError("Mã phòng không hợp lệ (chỉ gồm chữ thường, số, dấu gạch dưới. VD: room5).")
+    clean_name = str(name or "").strip()
+    if not clean_name:
+        raise ValueError("Tên phòng chiếu không được để trống.")
+    clean_status = str(status or "active").strip().lower()
+    if clean_status not in VALID_ROOM_STATUSES:
+        raise ValueError(f"Trạng thái phòng không hợp lệ: {status}")
+
+    # Mặc định nếu không truyền row_spec: 8 hàng A..H x 10 ghế = 80 ghế (F..H là VIP)
+    if not row_spec:
+        row_spec = [
+            {"row": chr(65 + i), "count": 10, "tier": "VIP" if i >= 5 else "STANDARD"}
+            for i in range(8)
+        ]
+
+    now_iso = datetime.datetime.now(_TZ_VN).isoformat(timespec="seconds")
+    conn = _connect()
+    try:
+        cursor = conn.cursor()
+        exists = cursor.execute("SELECT 1 FROM rooms WHERE id = ?", (clean_id,)).fetchone()
+        if exists:
+            raise ValueError(f"Mã phòng '{clean_id}' đã tồn tại.")
+
+        # Validate & chuẩn bị danh sách ghế
+        validated_rows = []
+        max_cols = 1
+        seen_rows = set()
+        for spec in row_spec:
+            rl = _re.sub(r"[^A-Za-z]", "", str(spec.get("row") or "")).upper()
+            cnt = int(spec.get("count") or 0)
+            tier = str(spec.get("tier") or "STANDARD").upper()
+            if not rl or cnt <= 0 or cnt > 26:
+                raise ValueError(f"Cấu hình hàng ghế không hợp lệ: {spec}")
+            if rl in seen_rows:
+                raise ValueError(f"Trùng tên hàng ghế '{rl}'.")
+            if tier not in VALID_SEAT_TIERS:
+                tier = "STANDARD"
+            seen_rows.add(rl)
+            max_cols = max(max_cols, cnt)
+            validated_rows.append((rl, cnt, tier))
+
+        total_seats = sum(cnt for _, cnt, _ in validated_rows)
+        cursor.execute(
+            """
+            INSERT INTO rooms (id, name, total_seats, screen_type, is_active, status, sound_system, description, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                clean_id,
+                clean_name,
+                total_seats,
+                str(screen_type or "2D Standard").strip(),
+                1 if clean_status == "active" else 0,
+                clean_status,
+                str(sound_system or "Dolby Digital 7.1").strip(),
+                str(description or "").strip(),
+                now_iso,
+                now_iso,
+            ),
+        )
+
+        seat_inserts = []
+        for rl, cnt, tier in validated_rows:
+            for num in range(1, cnt + 1):
+                sid = f"{rl}{num:02d}"
+                col_idx = _compute_default_col_index(clean_id, rl, num, cnt, max_cols)
+                seat_inserts.append((clean_id, sid, rl, num, col_idx, tier, "active", "", now_iso))
+
+        cursor.executemany(
+            """
+            INSERT INTO room_seats
+            (room_id, seat_id, row_label, seat_number, col_index, seat_tier, status, note, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            seat_inserts,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Khởi tạo file JSON rỗng trong seats_configs để chờ hiệu chuẩn AI
+    cfg_path = os.path.join(_SEATS_CONFIGS_DIR, f"seats_config_{clean_id}.json")
+    if not os.path.exists(cfg_path):
+        _save_room_polygons(clean_id, {})
+
+    return get_room_by_id(clean_id)
+
+
+def update_room_record(room_id: str, data: dict) -> dict:
+    """Cập nhật thông tin phòng chiếu (tên, loại màn hình, âm thanh, trạng thái, mô tả)."""
+    clean_id = _normalize_room_id(room_id)
+    if not clean_id:
+        raise ValueError("Thiếu mã phòng.")
+    now_iso = datetime.datetime.now(_TZ_VN).isoformat(timespec="seconds")
+    conn = _connect()
+    try:
+        cursor = conn.cursor()
+        row = cursor.execute("SELECT id, name, screen_type, sound_system, description, camera_source, status FROM rooms WHERE id = ?", (clean_id,)).fetchone()
+        if not row:
+            raise LookupError(f"Không tìm thấy phòng '{clean_id}'.")
+
+        new_name = str(data.get("name") if data.get("name") is not None else row[1]).strip()
+        if not new_name:
+            raise ValueError("Tên phòng không được để trống.")
+        new_screen = str(data.get("screen_type") if data.get("screen_type") is not None else row[2]).strip() or "2D Standard"
+        new_sound = str(data.get("sound_system") if data.get("sound_system") is not None else row[3]).strip() or "Dolby Digital 7.1"
+        new_desc = str(data.get("description") if data.get("description") is not None else (row[4] or "")).strip()
+        new_cam = str(data.get("camera_source") if data.get("camera_source") is not None else (row[5] or "")).strip()
+        new_status = str(data.get("status") if data.get("status") is not None else (row[6] or "active")).strip().lower()
+        if new_status not in VALID_ROOM_STATUSES:
+            raise ValueError(f"Trạng thái phòng phải thuộc {VALID_ROOM_STATUSES}.")
+
+        cursor.execute(
+            """
+            UPDATE rooms
+            SET name = ?, screen_type = ?, sound_system = ?, description = ?, camera_source = ?,
+                status = ?, is_active = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (new_name, new_screen, new_sound, new_desc, new_cam, new_status, 1 if new_status == "active" else 0, now_iso, clean_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return get_room_by_id(clean_id)
+
+
+def delete_or_close_room_record(room_id: str) -> dict:
+    """Xóa cứng phòng nếu chưa có dữ liệu lịch sử; nếu đã có suất chiếu/vé/sự cố thì đóng mềm (status='closed')."""
+    clean_id = _normalize_room_id(room_id)
+    if not clean_id:
+        raise ValueError("Thiếu mã phòng.")
+    now_iso = datetime.datetime.now(_TZ_VN).isoformat(timespec="seconds")
+    conn = _connect()
+    try:
+        cursor = conn.cursor()
+        exists = cursor.execute("SELECT name FROM rooms WHERE id = ?", (clean_id,)).fetchone()
+        if not exists:
+            raise LookupError(f"Không tìm thấy phòng '{clean_id}'.")
+
+        show_cnt = cursor.execute("SELECT COUNT(*) FROM showtimes WHERE room_id = ?", (clean_id,)).fetchone()[0]
+        ticket_cnt = cursor.execute("SELECT COUNT(*) FROM tickets WHERE room_id = ?", (clean_id,)).fetchone()[0]
+        alert_cnt = cursor.execute("SELECT COUNT(*) FROM alerts WHERE room_id = ?", (clean_id,)).fetchone()[0]
+        inc_cnt = cursor.execute("SELECT COUNT(*) FROM incidents WHERE room_id = ?", (clean_id,)).fetchone()[0]
+
+        if show_cnt > 0 or ticket_cnt > 0 or alert_cnt > 0 or inc_cnt > 0:
+            cursor.execute(
+                "UPDATE rooms SET status = 'closed', is_active = 0, updated_at = ? WHERE id = ?",
+                (now_iso, clean_id),
+            )
+            conn.commit()
+            return {
+                "action": "closed",
+                "room_id": clean_id,
+                "message": f"Phòng '{exists[0]}' đã phát sinh lịch sử ({show_cnt} suất chiếu, {ticket_cnt} vé) nên hệ thống đã chuyển sang trạng thái 'Tạm đóng' thay vì xóa vĩnh viễn.",
+            }
+
+        cursor.execute("DELETE FROM rooms WHERE id = ?", (clean_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Dọn file seats_config rỗng (nếu là phòng mới tạo không có lịch sử)
+    cfg_path = os.path.join(_SEATS_CONFIGS_DIR, f"seats_config_{clean_id}.json")
+    if clean_id not in ("room1", "room2", "room3", "room4") and os.path.isfile(cfg_path):
+        try:
+            os.remove(cfg_path)
+        except OSError:
+            pass
+    return {
+        "action": "deleted",
+        "room_id": clean_id,
+        "message": f"Đã xóa phòng '{exists[0]}' ({clean_id}) thành công.",
+    }
+
+
+def get_room_seats_full(room_id: str, show_id: str = None) -> dict:
+    """Trả về cấu trúc sơ đồ ghế đầy đủ (room_seats + polygons + trạng thái vé/cảnh báo/sự cố)."""
+    clean_id = _normalize_room_id(room_id)
+    if not clean_id:
+        raise ValueError("Thiếu mã phòng.")
+    conn = _connect()
+    conn.row_factory = sqlite3.Row
+    try:
+        cursor = conn.cursor()
+        room_row = cursor.execute("SELECT * FROM rooms WHERE id = ?", (clean_id,)).fetchone()
+        if not room_row:
+            raise LookupError(f"Không tìm thấy phòng '{clean_id}'.")
+
+        seat_rows = cursor.execute(
+            "SELECT * FROM room_seats WHERE room_id = ? ORDER BY row_label ASC, seat_number ASC",
+            (clean_id,),
+        ).fetchall()
+        polygons = _load_room_polygons(clean_id)
+        poly_keys = set(polygons.keys())
+
+        # Vé đã quét & cảnh báo AI (lọc theo show_id nếu có)
+        occupied_set = set()
+        warning_set = set()
+        missing_set = set()
+        if show_id:
+            t_rows = cursor.execute(
+                "SELECT seat_id FROM tickets WHERE room_id = ? AND show_id = ?",
+                (clean_id, show_id),
+            ).fetchall()
+            occupied_set = {normalize_seat(r[0]) for r in t_rows if r[0]}
+            a_rows = cursor.execute(
+                "SELECT seat_id, alert_type FROM alerts WHERE room_id = ? AND show_id = ? AND resolved = 0",
+                (clean_id, show_id),
+            ).fetchall()
+            for a_seat, a_type in a_rows:
+                if not a_seat:
+                    continue
+                ns = normalize_seat(a_seat)
+                if a_type == "MISSING_GUEST":
+                    missing_set.add(ns)
+                else:
+                    warning_set.add(ns)
+
+        # Sự cố hỏng ghế đang mở của phòng
+        broken_incident_set = set()
+        inc_rows = cursor.execute(
+            "SELECT category, seat_ids FROM incidents WHERE room_id = ? AND status = 'open'",
+            (clean_id,),
+        ).fetchall()
+        for cat, raw_sids in inc_rows:
+            if not raw_sids:
+                continue
+            try:
+                parsed = json.loads(raw_sids)
+                if isinstance(parsed, list):
+                    for s in parsed:
+                        if cat == "seat_damage":
+                            broken_incident_set.add(normalize_seat(s))
+            except Exception:
+                pass
+
+        seat_details = []
+        rows_dict = {}
+        max_col = 0
+        for sr in seat_rows:
+            sid = sr["seat_id"]
+            rl = sr["row_label"]
+            st = sr["status"] or "active"
+            col_i = int(sr["col_index"] or 0)
+            max_col = max(max_col, col_i)
+            if st != "disabled":
+                rows_dict[rl] = rows_dict.get(rl, 0) + 1
+            seat_details.append({
+                "seat_id": sid,
+                "row_label": rl,
+                "seat_number": int(sr["seat_number"]),
+                "col_index": col_i,
+                "seat_tier": (sr["seat_tier"] or "STANDARD").upper(),
+                "status": st,
+                "note": sr["note"] or "",
+                "has_polygon": sid in poly_keys,
+                "is_occupied": sid in occupied_set,
+                "is_warning": sid in warning_set,
+                "is_missing": sid in missing_set,
+                "has_open_damage_incident": sid in broken_incident_set,
+            })
+
+        return {
+            "room_id": clean_id,
+            "name": room_row["name"],
+            "screen_type": room_row["screen_type"],
+            "sound_system": room_row["sound_system"],
+            "status": room_row["status"],
+            "rows": sorted(rows_dict.keys()),
+            "row_counts": rows_dict,
+            "max_cols": max_col + 1 if seat_details else 0,
+            "total_seats": sum(rows_dict.values()),
+            "seats": [s["seat_id"] for s in seat_details if s["status"] != "disabled"],
+            "seat_details": seat_details,
+            "polygons": polygons,
+            "show_id": show_id,
+        }
+    finally:
+        conn.close()
+
+
+def manage_room_seats(room_id: str, action: str, payload: dict) -> dict:
+    """Thực thi nghiệp vụ quản trị sơ đồ ghế (lưu bền vững SQLite & đồng bộ seats_configs JSON)."""
+    clean_id = _normalize_room_id(room_id)
+    if not clean_id:
+        raise ValueError("Thiếu mã phòng.")
+    act = str(action or "").strip().lower()
+    now_iso = datetime.datetime.now(_TZ_VN).isoformat(timespec="seconds")
+
+    conn = _connect()
+    try:
+        cursor = conn.cursor()
+        exists = cursor.execute("SELECT 1 FROM rooms WHERE id = ?", (clean_id,)).fetchone()
+        if not exists:
+            raise LookupError(f"Không tìm thấy phòng '{clean_id}'.")
+
+        affected = []
+        message = ""
+
+        if act == "add_seat":
+            raw_row = _re.sub(r"[^A-Za-z]", "", str(payload.get("row_label") or "")).upper()
+            if not raw_row:
+                raise ValueError("Vui lòng nhập tên hàng ghế (VD: A, B, M).")
+            seat_num = payload.get("seat_number")
+            if seat_num is None or str(seat_num).strip() == "":
+                # Tự động tăng mã ghế tiếp theo trong hàng
+                cur_max = cursor.execute(
+                    "SELECT COALESCE(MAX(seat_number), 0) FROM room_seats WHERE room_id = ? AND row_label = ?",
+                    (clean_id, raw_row),
+                ).fetchone()[0]
+                seat_num = int(cur_max) + 1
+            else:
+                seat_num = int(seat_num)
+            rl, num, norm_id = _parse_seat_code(f"{raw_row}{seat_num}")
+
+            dup = cursor.execute(
+                "SELECT 1 FROM room_seats WHERE room_id = ? AND seat_id = ?",
+                (clean_id, norm_id),
+            ).fetchone()
+            if dup:
+                raise ValueError(f"Ghế '{norm_id}' đã tồn tại trong phòng {clean_id}.")
+
+            tier = str(payload.get("seat_tier") or ("VIP" if rl in ("F", "G", "H", "I", "J") else "STANDARD")).upper()
+            if tier not in VALID_SEAT_TIERS:
+                raise ValueError(f"Hạng ghế không hợp lệ: {tier}")
+            st = str(payload.get("status") or "active").lower()
+            if st not in VALID_SEAT_STATUSES:
+                st = "active"
+            note = str(payload.get("note") or "").strip()
+
+            col_idx = payload.get("col_index")
+            if col_idx is None:
+                # Đặt ở cột trống bên trái hoặc bên phải của hàng
+                existing_cols = [
+                    r[0]
+                    for r in cursor.execute(
+                        "SELECT col_index FROM room_seats WHERE room_id = ? AND row_label = ?",
+                        (clean_id, rl),
+                    ).fetchall()
+                ]
+                if existing_cols:
+                    # Vì số ghế lớn nằm bên trái (col nhỏ) trong góc nhìn khán giả:
+                    # nếu thêm số lớn hơn max hiện tại -> đặt bên trái (dịch các ghế khác +1 nếu col 0 đã chiếm), hoặc đặt max_col + 1
+                    min_c, max_c = min(existing_cols), max(existing_cols)
+                    if min_c > 0:
+                        col_idx = min_c - 1
+                    else:
+                        col_idx = max_c + 1
+                else:
+                    col_idx = 0
+            else:
+                col_idx = max(0, int(col_idx))
+
+            cursor.execute(
+                """
+                INSERT INTO room_seats (room_id, seat_id, row_label, seat_number, col_index, seat_tier, status, note, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (clean_id, norm_id, rl, num, col_idx, tier, st, note, now_iso),
+            )
+            affected.append(norm_id)
+            message = f"Đã thêm ghế {norm_id} (Hạng {tier}) vào hàng {rl}."
+
+        elif act == "add_row":
+            raw_row = _re.sub(r"[^A-Za-z]", "", str(payload.get("row_label") or "")).upper()
+            if not raw_row or len(raw_row) > 2:
+                raise ValueError("Tên hàng ghế phải là 1–2 chữ cái (VD: M, N).")
+            count = int(payload.get("count") or 0)
+            if count <= 0 or count > 26:
+                raise ValueError("Số ghế trong hàng phải từ 1 đến 26.")
+            row_exists = cursor.execute(
+                "SELECT COUNT(*) FROM room_seats WHERE room_id = ? AND row_label = ?",
+                (clean_id, raw_row),
+            ).fetchone()[0]
+            if row_exists > 0:
+                raise ValueError(f"Hàng ghế '{raw_row}' đã tồn tại trong phòng {clean_id}.")
+
+            tier = str(payload.get("seat_tier") or "STANDARD").upper()
+            if tier not in VALID_SEAT_TIERS:
+                tier = "STANDARD"
+            room_max_cols = cursor.execute(
+                "SELECT COALESCE(MAX(col_index), 15) + 1 FROM room_seats WHERE room_id = ?",
+                (clean_id,),
+            ).fetchone()[0]
+            max_cols = max(int(room_max_cols), count)
+
+            inserts = []
+            for num in range(1, count + 1):
+                sid = f"{raw_row}{num:02d}"
+                col_idx = _compute_default_col_index(clean_id, raw_row, num, count, max_cols)
+                inserts.append((clean_id, sid, raw_row, num, col_idx, tier, "active", "", now_iso))
+                affected.append(sid)
+
+            cursor.executemany(
+                """
+                INSERT INTO room_seats (room_id, seat_id, row_label, seat_number, col_index, seat_tier, status, note, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                inserts,
+            )
+            message = f"Đã thêm hàng {raw_row} gồm {count} ghế (Hạng {tier})."
+
+        elif act == "update_seats":
+            raw_ids = payload.get("seat_ids") or []
+            if not raw_ids:
+                raise ValueError("Chưa chọn ghế nào để cập nhật.")
+            seat_ids = [normalize_seat(s) for s in raw_ids]
+            new_tier = payload.get("seat_tier")
+            new_status = payload.get("status")
+            new_note = payload.get("note")
+            col_delta = payload.get("col_delta")
+
+            if new_tier is not None:
+                new_tier = str(new_tier).upper()
+                if new_tier not in VALID_SEAT_TIERS:
+                    raise ValueError(f"Hạng ghế không hợp lệ: {new_tier}")
+            if new_status is not None:
+                new_status = str(new_status).lower()
+                if new_status not in VALID_SEAT_STATUSES:
+                    raise ValueError(f"Trạng thái ghế không hợp lệ: {new_status}")
+
+            for sid in seat_ids:
+                sets = ["updated_at = ?"]
+                params = [now_iso]
+                if new_tier is not None:
+                    sets.append("seat_tier = ?")
+                    params.append(new_tier)
+                if new_status is not None:
+                    sets.append("status = ?")
+                    params.append(new_status)
+                if new_note is not None:
+                    sets.append("note = ?")
+                    params.append(str(new_note).strip())
+                if col_delta is not None:
+                    sets.append("col_index = MAX(0, col_index + ?)")
+                    params.append(int(col_delta))
+                params.extend([clean_id, sid])
+                res = cursor.execute(
+                    f"UPDATE room_seats SET {', '.join(sets)} WHERE room_id = ? AND seat_id = ?",
+                    tuple(params),
+                )
+                if res.rowcount > 0:
+                    affected.append(sid)
+            message = f"Đã cập nhật {len(affected)} ghế."
+
+        elif act == "delete_seats":
+            raw_ids = payload.get("seat_ids") or []
+            if not raw_ids:
+                raise ValueError("Chưa chọn ghế nào để xóa.")
+            seat_ids = [normalize_seat(s) for s in raw_ids]
+            today_iso = datetime.datetime.now(_TZ_VN).date().isoformat()
+            # Chặn xóa ghế nếu có vé ở các suất từ hôm nay trở đi
+            blocked = []
+            for sid in seat_ids:
+                t_cnt = cursor.execute(
+                    """
+                    SELECT COUNT(*) FROM tickets t
+                    JOIN showtimes s ON t.room_id = s.room_id AND t.show_id = s.show_id
+                    WHERE t.room_id = ? AND t.seat_id = ? AND s.status = 'scheduled' AND substr(s.start_at, 1, 10) >= ?
+                    """,
+                    (clean_id, sid, today_iso),
+                ).fetchone()[0]
+                if t_cnt > 0:
+                    blocked.append(sid)
+            if blocked:
+                raise ValueError(
+                    f"Không thể xóa ghế {', '.join(blocked)} vì đang có vé đã quét cho suất chiếu từ hôm nay. Hãy chuyển sang trạng thái 'Bảo trì'."
+                )
+
+            polygons = _load_room_polygons(clean_id)
+            poly_changed = False
+            for sid in seat_ids:
+                res = cursor.execute(
+                    "DELETE FROM room_seats WHERE room_id = ? AND seat_id = ?",
+                    (clean_id, sid),
+                )
+                if res.rowcount > 0:
+                    affected.append(sid)
+                    if sid in polygons:
+                        polygons.pop(sid, None)
+                        poly_changed = True
+            if poly_changed:
+                _save_room_polygons(clean_id, polygons)
+            message = f"Đã xóa {len(affected)} ghế khỏi phòng {clean_id}."
+        else:
+            raise ValueError(f"Hành động quản lý ghế không hợp lệ: '{act}'.")
+
+        total_now = _refresh_room_total_seats(cursor, clean_id, now_iso)
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Làm mới cache hạng ghế trong seat_mapper
+    try:
+        from seat_mapper import invalidate_seat_tier_cache
+        invalidate_seat_tier_cache(clean_id)
+    except Exception:
+        pass
+
+    return {
+        "status": "success",
+        "room_id": clean_id,
+        "action": act,
+        "affected_seats": affected,
+        "total_seats": total_now,
+        "message": message,
+    }
+
+
+init_db()

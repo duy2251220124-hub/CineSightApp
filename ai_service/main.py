@@ -39,10 +39,40 @@ from database import (
     showtime_exists,
     touch_employee_last_seen,
     is_inactive_account_with_valid_password,
+    get_all_rooms_with_stats,
+    get_room_by_id,
+    create_room_record,
+    update_room_record,
+    delete_or_close_room_record,
+    get_room_seats_full,
+    manage_room_seats,
 )
 from security import create_token, verify_token
-from seat_mapper import load_seats_config, process_ai_detections, generate_alerts
-from movies_repo import init_movies_tables, get_all_movies, get_catalog_showtimes
+from seat_mapper import load_seats_config, process_ai_detections, generate_alerts, suppress_bag_overlapping_heads
+from bag_verifier import HeadVsBagVerifier
+from movies_repo import (
+    ConflictError,
+    init_movies_tables,
+    get_all_movies,
+    get_movie_by_id,
+    create_movie,
+    update_movie,
+    set_movie_active,
+    backfill_movies_metadata_from_snapshots,
+    get_catalog_showtimes,
+    create_showtime,
+    update_showtime,
+    delete_showtime,
+    get_free_slots_for_room,
+    copy_day_showtimes,
+    get_connection as get_movies_connection,
+)
+from scheduler import (
+    AUTO_SCHEDULE_RULES_CATALOG,
+    DEFAULT_CONFIG as DEFAULT_SCHEDULER_CONFIG,
+    SchedulerConfig,
+    auto_schedule_days,
+)
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB giới hạn ảnh upload (Điểm 9)
 
@@ -203,6 +233,7 @@ def sync_tickets_from_app(
             tickets_list,
             scanned_by_id=scanned_by_id,
             device_id=device_id,
+            require_signature=True,
         )
         conflicts = sync_res.get("conflicts", [])
         forged = sync_res.get("forged_tickets", [])
@@ -330,19 +361,37 @@ async def analyze_cinema_room(
 
     t_start = time.perf_counter()
     detected_heads = []
-    results = model.predict(img, conf=MODEL_CONF, iou=0.45, imgsz=MODEL_IMGSZ, classes=[0], augment=False, verbose=False)
+    model_names = getattr(model, "names", None) or {}
+    is_two_class = len(model_names) >= 2
+    pred_classes = [0, 1] if is_two_class else [0]
+    pred_conf = min(MODEL_CONF, 0.22) if is_two_class else MODEL_CONF
+    results = model.predict(img, conf=pred_conf, iou=0.45, imgsz=MODEL_IMGSZ, classes=pred_classes, augment=False, verbose=False)
+    raw_head_boxes = []
+    raw_bag_boxes = []
     for r in results:
         for box in r.boxes:
             x1, y1, x2, y2 = box.xyxy[0].tolist()
             conf = float(box.conf[0].item()) if box.conf is not None and len(box.conf) > 0 else 1.0
-            cx = ((x1 + x2) / 2.0) * scale_x
-            cy = (y1 + 0.78 * (y2 - y1)) * scale_y
-            bw = (x2 - x1) * scale_x
-            bh = (y2 - y1) * scale_y
-            detected_heads.append((cx, cy, conf, bw, bh))
+            cls_id = int(box.cls[0].item()) if box.cls is not None and len(box.cls) > 0 else 0
+            if cls_id == 1:
+                raw_bag_boxes.append((x1, y1, x2, y2, conf))
+            elif conf >= MODEL_CONF:
+                raw_head_boxes.append((x1, y1, x2, y2, conf))
+
+    # Khử dự đoán giả của lớp 'head' chồng lên lớp 'bag' (nếu chạy model 2 lớp)
+    clean_head_boxes = suppress_bag_overlapping_heads(raw_head_boxes, raw_bag_boxes)
+    # Tầng 2 (Stage 2 Cascade): Mạng CNN xác thực ngữ cảnh Đầu người vs Balo/Áo khoác/Mũ bảo hiểm
+    if bag_verifier is not None and clean_head_boxes:
+        clean_head_boxes = bag_verifier.filter_head_boxes(img, clean_head_boxes)
+    for x1, y1, x2, y2, conf in clean_head_boxes:
+        cx = ((x1 + x2) / 2.0) * scale_x
+        cy = (y1 + 0.78 * (y2 - y1)) * scale_y
+        bw = (x2 - x1) * scale_x
+        bh = (y2 - y1) * scale_y
+        detected_heads.append((cx, cy, conf, bw, bh))
     t_after_yolo = time.perf_counter()
 
-    tap_B = process_ai_detections(detected_heads, seats_config)
+    tap_B = process_ai_detections(detected_heads, seats_config, img=img)
     valid_people_count = len(tap_B)
     t_after_map = time.perf_counter()
 
@@ -495,46 +544,66 @@ def delete_alerts_endpoint(request: Request, room_id: str = None, show_id: str =
 
 @app.get("/api/v1/rooms")
 def fetch_rooms():
-    import json
-    import glob
-    
-    configs_dir = os.path.join(os.path.dirname(__file__), "seats_configs")
-    calibration_dir = os.path.join(os.path.dirname(__file__), "calibration_images")
-    
-    rooms = []
-    if os.path.exists(configs_dir):
-        for config_path in sorted(glob.glob(os.path.join(configs_dir, "*.json"))):
-            raw_name = os.path.splitext(os.path.basename(config_path))[0]
-            room_id = raw_name.replace("seats_config_", "")
-            room_num = room_id.replace("room", "")
-            room_name = f"Phòng chiếu số {room_num}" if room_num.isdigit() else room_id
-            try:
-                with open(config_path, "r", encoding="utf-8") as f:
-                    seats_data = json.load(f)
-                total_seats = len(seats_data)
-                is_calibrated = os.path.exists(os.path.join(calibration_dir, f"{room_id}.jpg"))
-                rows_dict = {}
-                for sname in sorted(seats_data.keys()):
-                    m = re.match(r'([A-Za-z]+)', sname)
-                    if m:
-                        r_code = m.group(1).upper()
-                        rows_dict[r_code] = rows_dict.get(r_code, 0) + 1
-                rows_list = list(rows_dict.keys())
-
-                rooms.append({
-                    "room_id": room_id,
-                    "name": room_name,
-                    "total_seats": total_seats,
-                    "rows": rows_list,
-                    "row_counts": rows_dict,
-                    "is_calibrated": is_calibrated,
-                    "config_file": f"seats_configs/{raw_name}.json"
-                })
-            except Exception as e:
-                print(f"Lỗi đọc config {room_id}: {e}")
-                
+    rooms = get_all_rooms_with_stats()
     return {"status": "success", "rooms": rooms}
- 
+
+
+@app.post("/api/v1/rooms")
+async def create_room_endpoint(request: Request):
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
+    try:
+        payload = await request.json()
+        room = create_room_record(
+            room_id=payload.get("room_id") or payload.get("id"),
+            name=payload.get("name"),
+            screen_type=payload.get("screen_type", "2D Standard"),
+            sound_system=payload.get("sound_system", "Dolby Digital 7.1"),
+            description=payload.get("description", ""),
+            status=payload.get("status", "active"),
+            row_spec=payload.get("row_spec"),
+        )
+        return {"status": "success", "room": room, "message": f"Đã tạo phòng '{room['name']}' ({room['total_seats']} ghế)."}
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.put("/api/v1/rooms/{room_id}")
+async def update_room_endpoint(room_id: str, request: Request):
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
+    try:
+        payload = await request.json()
+        room = update_room_record(room_id, payload)
+        return {"status": "success", "room": room, "message": f"Đã cập nhật thông tin {room['name']}."}
+    except LookupError as le:
+        return JSONResponse(status_code=404, content={"error": str(le)})
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.delete("/api/v1/rooms/{room_id}")
+def delete_room_endpoint(room_id: str, request: Request):
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
+    try:
+        res = delete_or_close_room_record(room_id)
+        return {"status": "success", **res}
+    except LookupError as le:
+        return JSONResponse(status_code=404, content={"error": str(le)})
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
 @app.get("/api/v1/calibration_image/{room_id}")
 def get_calibration_image(room_id: str):
     clean_room_id = room_id.replace("seats_config_", "")
@@ -547,8 +616,67 @@ def get_calibration_image(room_id: str):
         return FileResponse(raw_path, media_type="image/jpeg")
     return JSONResponse(status_code=404, content={"error": "Calibration image not found"})
 
+
+def _resolve_calibration_targets(room_id: str) -> list[str]:
+    """Chuẩn hóa room_id thành danh sách phòng hợp lệ, tránh ghi đè nhầm phòng 3 (132 ghế)."""
+    clean_room_id = re.sub(r"[^a-z0-9_]", "", room_id.replace("seats_config_", "").strip().lower())
+    if clean_room_id == "all":
+        return ["room1", "room2", "room3", "room4"]
+    if clean_room_id in ("rooms_124", "room_124", "room124", "124"):
+        return ["room1", "room2", "room4"]
+    if clean_room_id in ("room1", "room2", "room3", "room4"):
+        return [clean_room_id]
+    if get_room_by_id(clean_room_id) is not None:
+        return [clean_room_id]
+    raise ValueError(f"Mã phòng không hợp lệ: {room_id}")
+
+
+@app.post("/api/v1/calibration_image/{room_id}")
+async def save_calibration_image_endpoint(room_id: str, request: Request, file: UploadFile = File(...)):
+    """Lưu ảnh sơ đồ ghế đã gán nhãn (.jpg) vào ai_service/calibration_images/{room}_annotated.jpg."""
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
+    try:
+        targets = _resolve_calibration_targets(room_id)
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            return JSONResponse(status_code=400, content={"error": "Tệp ảnh rỗng."})
+        if len(raw_bytes) > MAX_IMAGE_BYTES:
+            return JSONResponse(status_code=413, content={"error": "Ảnh vượt quá giới hạn 10 MB."})
+
+        np_arr = np.frombuffer(raw_bytes, np.uint8)
+        img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        if img is None:
+            return JSONResponse(status_code=400, content={"error": "Tệp tải lên không phải ảnh hợp lệ."})
+        ok, encoded = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        if not ok:
+            return JSONResponse(status_code=500, content={"error": "Không thể nén ảnh JPEG."})
+        jpg_bytes = encoded.tobytes()
+
+        calib_dir = os.path.join(os.path.dirname(__file__), "calibration_images")
+        os.makedirs(calib_dir, exist_ok=True)
+        saved_files = []
+        for r in targets:
+            out_path = os.path.join(calib_dir, f"{r}_annotated.jpg")
+            with open(out_path, "wb") as f:
+                f.write(jpg_bytes)
+            saved_files.append(f"{r}_annotated.jpg")
+
+        return {
+            "status": "success",
+            "targets": targets,
+            "files": saved_files,
+            "message": f"Đã lưu ảnh sơ đồ cho {', '.join(targets)} ({', '.join(saved_files)})",
+        }
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
 @app.get("/api/v1/rooms/{room_id}/seats")
-def fetch_room_seats(room_id: str):
+def fetch_room_seats(room_id: str, show_id: str = None):
     clean_room_id = room_id.replace("seats_config_", "").strip()
     if clean_room_id.lower() == "all":
         best_cfg = {}
@@ -556,32 +684,33 @@ def fetch_room_seats(room_id: str):
             cfg = load_seats_config(r)
             if cfg and len(cfg) > len(best_cfg):
                 best_cfg = cfg
-        seats_config = best_cfg
-    else:
-        seats_config = load_seats_config(clean_room_id)
+        if not best_cfg:
+            return JSONResponse(status_code=404, content={"error": "Không tìm thấy sơ đồ ghế."})
+        rows_dict = {}
+        for sname in sorted(best_cfg.keys()):
+            m = re.match(r"([A-Za-z]+)", sname)
+            if m:
+                r_code = m.group(1).upper()
+                rows_dict[r_code] = rows_dict.get(r_code, 0) + 1
+        return {
+            "status": "success",
+            "room_id": "all",
+            "name": "Tất cả phòng chiếu (Đồng bộ)",
+            "rows": sorted(rows_dict.keys()),
+            "row_counts": rows_dict,
+            "total_seats": len(best_cfg),
+            "seats": list(best_cfg.keys()),
+            "polygons": best_cfg,
+        }
 
-    if not seats_config:
-        return JSONResponse(status_code=404, content={"error": f"Không tìm thấy sơ đồ ghế cho '{clean_room_id}'"})
-    room_num = clean_room_id.replace("room", "")
-    room_name = "Tất cả phòng chiếu (Đồng bộ)" if clean_room_id.lower() == "all" else (f"Phòng chiếu số {room_num}" if room_num.isdigit() else clean_room_id)
-    rows_dict = {}
-    for sname in sorted(seats_config.keys()):
-        m = re.match(r'([A-Za-z]+)', sname)
-        if m:
-            r_code = m.group(1).upper()
-            rows_dict[r_code] = rows_dict.get(r_code, 0) + 1
-    rows_list = sorted(list(rows_dict.keys()))
+    try:
+        full = get_room_seats_full(clean_room_id, show_id=show_id)
+        return {"status": "success", **full}
+    except LookupError as le:
+        return JSONResponse(status_code=404, content={"error": str(le)})
+    except Exception as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
 
-    return {
-        "status": "success",
-        "room_id": clean_room_id,
-        "name": room_name,
-        "rows": rows_list,
-        "row_counts": rows_dict,
-        "total_seats": len(seats_config),
-        "seats": list(seats_config.keys()),
-        "polygons": seats_config
-    }
 
 @app.post("/api/v1/rooms/{room_id}/seats")
 async def save_room_seats_endpoint(room_id: str, request: Request):
@@ -590,36 +719,228 @@ async def save_room_seats_endpoint(room_id: str, request: Request):
         return auth_err
     try:
         data = await request.json()
-        clean_room_id = room_id.replace("seats_config_", "").strip().lower()
-        targets = ["room1", "room2", "room3", "room4"] if clean_room_id == "all" else [clean_room_id]
-        
+        targets = _resolve_calibration_targets(room_id)
+
         cfg_dir = os.path.join(os.path.dirname(__file__), "seats_configs")
         os.makedirs(cfg_dir, exist_ok=True)
         for r in targets:
             config_path = os.path.join(cfg_dir, f"seats_config_{r}.json")
             with open(config_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=4, ensure_ascii=False)
-                
-        msg = f"Đã lưu thành công {len(data)} ghế đồng bộ cho TẤT CẢ các phòng (room1 -> room4)" if clean_room_id == "all" else f"Đã lưu thành công {len(data)} ghế cho {clean_room_id}"
-        return {"status": "success", "message": msg}
+
+        target_label = "TẤT CẢ các phòng (room1 -> room4)" if len(targets) == 4 else ", ".join(targets)
+        msg = f"Đã lưu thành công {len(data)} ghế cho {target_label}"
+        return {"status": "success", "targets": targets, "message": msg}
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"error": str(ve)})
     except Exception as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
+
+
+@app.post("/api/v1/rooms/{room_id}/seats/manage")
+async def manage_room_seats_endpoint(room_id: str, request: Request):
+    """Nghiệp vụ quản trị sơ đồ ghế (thêm ghế, thêm hàng, đổi hạng STANDARD/VIP/COUPLE, bảo trì/ẩn, xóa ghế)."""
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
+    try:
+        payload = await request.json()
+        action = payload.get("action")
+        res = manage_room_seats(room_id, action, payload)
+        full = get_room_seats_full(room_id)
+        return {**res, "room_seats": full}
+    except LookupError as le:
+        return JSONResponse(status_code=404, content={"error": str(le)})
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
 
 
 @app.get("/api/v1/showtimes")
 def fetch_showtimes_endpoint(room_id: str = None, date: str = None, movie_id: int = None):
     clean_room = room_id.replace("seats_config_", "") if room_id else None
     catalog_items = get_catalog_showtimes(date_str=date, room_id=clean_room, movie_id=movie_id)
+    active_rooms = [r["room_id"] for r in get_all_rooms_with_stats() if r["status"] == "active"]
     return {
         "status": "success",
         "count": len(catalog_items),
         "rules": {
             "first_show_start": "08:30",
+            "last_show_start": "22:30",
             "gap_minutes": 15,
-            "rooms": ["room1", "room2", "room3", "room4"]
+            "rooms": active_rooms or ["room1", "room2", "room3", "room4"],
+            "auto_rules": AUTO_SCHEDULE_RULES_CATALOG,
         },
-        "showtimes": catalog_items
+        "showtimes": catalog_items,
     }
+
+
+@app.get("/api/v1/showtimes/free-slots")
+def fetch_free_slots_endpoint(
+    room_id: str,
+    date: str,
+    duration_minutes: int = 110,
+    gap_minutes: int = 15,
+    exclude_id: int = None,
+):
+    try:
+        clean_room = room_id.replace("seats_config_", "").strip()
+        slots = get_free_slots_for_room(
+            room_id=clean_room,
+            date_str=date,
+            duration_min=int(duration_minutes),
+            gap_min=int(gap_minutes),
+            exclude_db_id=exclude_id,
+        )
+        return {"status": "success", "room_id": clean_room, "date": date, "slots": slots}
+    except Exception as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+
+
+@app.post("/api/v1/showtimes")
+async def create_showtime_endpoint(request: Request):
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
+    try:
+        payload = await request.json()
+        created = create_showtime(payload)
+        return {
+            "status": "success",
+            "showtime": created,
+            "message": f"Đã tạo suất chiếu '{created['movie_name']}' lúc {created['start_time']} tại {created['room_name']}.",
+        }
+    except ConflictError as ce:
+        return JSONResponse(status_code=409, content={"error": str(ce), "conflict": ce.details})
+    except LookupError as le:
+        return JSONResponse(status_code=404, content={"error": str(le)})
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.put("/api/v1/showtimes/{showtime_db_id}")
+async def update_showtime_endpoint(showtime_db_id: int, request: Request):
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
+    try:
+        payload = await request.json()
+        res = update_showtime(showtime_db_id, payload)
+        msg = f"Đã cập nhật suất chiếu '{res['showtime']['movie_name']}' ({res['showtime']['start_time']} - {res['showtime']['end_time']})."
+        if res["cascaded_count"] > 0:
+            msg += f" Đã tự động đẩy lùi {res['cascaded_count']} suất phía sau để giữ khoảng nghỉ."
+        return {"status": "success", **res, "message": msg}
+    except ConflictError as ce:
+        return JSONResponse(status_code=409, content={"error": str(ce), "conflict": ce.details})
+    except LookupError as le:
+        return JSONResponse(status_code=404, content={"error": str(le)})
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.delete("/api/v1/showtimes/{showtime_db_id}")
+def delete_showtime_endpoint(showtime_db_id: int, request: Request, force: bool = False):
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
+    try:
+        res = delete_showtime(showtime_db_id, force=force)
+        return {**res, "message": f"Đã hủy suất chiếu {res['show_id']} tại {res['room_id']}."}
+    except ConflictError as ce:
+        return JSONResponse(status_code=409, content={"error": str(ce), "conflict": ce.details})
+    except LookupError as le:
+        return JSONResponse(status_code=404, content={"error": str(le)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.post("/api/v1/showtimes/copy-day")
+async def copy_day_showtimes_endpoint(request: Request):
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
+    try:
+        payload = await request.json()
+        res = copy_day_showtimes(
+            source_date=payload.get("source_date"),
+            target_date=payload.get("target_date"),
+            room_ids=payload.get("room_ids"),
+            gap_min=int(payload.get("gap_minutes") or 15),
+        )
+        res["message"] = f"Đã sao chép {res['copied_count']} suất từ {res['source_date']} sang {res['target_date']}" + (
+            f" (bỏ qua {res['skipped_count']} suất trùng khung giờ)." if res["skipped_count"] else "."
+        )
+        return res
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.post("/api/v1/showtimes/auto-schedule")
+async def auto_schedule_endpoint(request: Request):
+    """Hệ thống Tự động Xếp lịch v2 theo 7 quy tắc nghiệp vụ rạp (hỗ trợ dry_run xem trước & write lưu thật)."""
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
+    try:
+        import datetime as _dt
+        payload = await request.json()
+        raw_date = str(payload.get("date") or _dt.date.today().isoformat()).strip()[:10]
+        start_d = _dt.date.fromisoformat(raw_date)
+        days = int(payload.get("days") or 1)
+        mode = str(payload.get("mode") or "fill_empty").strip().lower()
+        dry_run = bool(payload.get("dry_run", True))
+        prime_time_boost = bool(payload.get("prime_time_boost", True))
+        cross_stagger = int(payload.get("cross_room_stagger_minutes") or 30)
+        gap_min = max(5, min(60, int(payload.get("gap_minutes") if payload.get("gap_minutes") is not None else 15)))
+        allow_past_midnight = bool(payload.get("allow_past_midnight", True))
+
+        def _hhmm_to_m(v, fallback):
+            if not v or ":" not in str(v):
+                return fallback
+            h, m = str(v).split(":")[:2]
+            return int(h) * 60 + int(m)
+
+        open_min = _hhmm_to_m(payload.get("open_time"), DEFAULT_SCHEDULER_CONFIG.OPEN_MIN)
+        last_start_min = _hhmm_to_m(payload.get("last_start_time"), DEFAULT_SCHEDULER_CONFIG.LAST_START_MIN)
+        if last_start_min <= open_min:
+            raise ValueError("Giờ bắt đầu suất cuối phải lớn hơn giờ mở cửa.")
+
+        cfg = SchedulerConfig(
+            OPEN_MIN=open_min,
+            LAST_START_MIN=last_start_min,
+            GAP_MIN=gap_min,
+            ALLOW_PAST_MIDNIGHT=allow_past_midnight,
+        )
+        conn = get_movies_connection()
+        try:
+            report = auto_schedule_days(
+                conn=conn,
+                start_date=start_d,
+                days=days,
+                cfg=cfg,
+                mode=mode,
+                selected_movie_ids=payload.get("selected_movie_ids"),
+                room_ids=payload.get("room_ids"),
+                prime_time_boost=prime_time_boost,
+                cross_room_stagger_min=cross_stagger,
+                write=not dry_run,
+            )
+        finally:
+            conn.close()
+
+        return {"status": "success", "report": report}
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
 
 @app.get("/api/v1/catalog/showtimes")
 def fetch_catalog_showtimes_endpoint(date: str = None, room_id: str = None, movie_id: int = None):
@@ -628,17 +949,130 @@ def fetch_catalog_showtimes_endpoint(date: str = None, room_id: str = None, movi
     return {
         "status": "success",
         "count": len(items),
-        "showtimes": items
+        "showtimes": items,
     }
 
+
 @app.get("/api/v1/movies")
-def fetch_movies_endpoint(active_only: bool = True):
-    movies = get_all_movies(active_only=active_only)
+def fetch_movies_endpoint(active_only: bool = True, date: str = None):
+    movies = get_all_movies(active_only=active_only, date_str=date)
     return {
         "status": "success",
         "count": len(movies),
-        "movies": movies
+        "movies": movies,
     }
+
+
+@app.post("/api/v1/movies")
+async def create_movie_endpoint(request: Request):
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
+    try:
+        payload = await request.json()
+        movie = create_movie(payload)
+        return {"status": "success", "movie": movie, "message": f"Đã thêm phim '{movie['effective_title']}' vào kho phim."}
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.put("/api/v1/movies/{movie_id}")
+async def update_movie_endpoint(movie_id: int, request: Request):
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
+    try:
+        payload = await request.json()
+        movie = update_movie(movie_id, payload)
+        return {"status": "success", "movie": movie, "message": f"Đã cập nhật thông tin phim '{movie['effective_title']}'."}
+    except LookupError as le:
+        return JSONResponse(status_code=404, content={"error": str(le)})
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.patch("/api/v1/movies/{movie_id}/status")
+async def toggle_movie_status_endpoint(movie_id: int, request: Request):
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
+    try:
+        payload = await request.json()
+        is_active = bool(payload.get("is_active", True))
+        movie = set_movie_active(movie_id, is_active)
+        st_label = "Đang chiếu (Active)" if movie["is_active"] else "Tạm ngừng chiếu"
+        return {"status": "success", "movie": movie, "message": f"Đã chuyển '{movie['effective_title']}' sang {st_label}."}
+    except LookupError as le:
+        return JSONResponse(status_code=404, content={"error": str(le)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.post("/api/v1/movies/sync")
+def sync_movies_endpoint(request: Request):
+    """Đồng bộ danh mục phim: ưu tiên gọi TMDB API trực tiếp; nếu mạng chặn tự fallback về snapshot cục bộ mới nhất."""
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
+    try:
+        import glob as _glob
+        import datetime as _dt
+        tools_dir = os.path.join(os.path.dirname(__file__), "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from env_loader import load_env
+        from sync_movies import fetch_from_tmdb_live, load_from_snapshot, process_sync
+
+        load_env()
+        snapshot_data = None
+        sync_source = "tmdb_live"
+        source_detail = "TMDB API trực tiếp"
+        fallback_reason = None
+
+        try:
+            from tmdb_client import TmdbClient
+            client = TmdbClient(max_per_sec=4, timeout=6)
+            snapshot_data = fetch_from_tmdb_live(client, max_now=12, max_upcoming=6)
+            raw_dir = os.path.join(os.path.dirname(__file__), "data_raw")
+            os.makedirs(raw_dir, exist_ok=True)
+            out_file = os.path.join(raw_dir, f"tmdb_sync_{_dt.date.today().strftime('%Y%m%d')}.json")
+            with open(out_file, "w", encoding="utf-8") as f:
+                json.dump(snapshot_data, f, ensure_ascii=False, indent=2)
+            source_detail = f"TMDB API trực tiếp (đã lưu {os.path.basename(out_file)})"
+        except Exception as live_err:
+            fallback_reason = str(live_err)
+            sync_source = "snapshot_fallback"
+            raw_dir = os.path.join(os.path.dirname(__file__), "data_raw")
+            snaps = sorted(_glob.glob(os.path.join(raw_dir, "tmdb_sync_*.json")))
+            if not snaps:
+                return JSONResponse(
+                    status_code=502,
+                    content={"error": f"Không thể kết nối TMDB ({live_err}) và không có snapshot dự phòng."},
+                )
+            latest_snap = snaps[-1]
+            snapshot_data = load_from_snapshot(latest_snap)
+            source_detail = f"Snapshot cục bộ ({os.path.basename(latest_snap)})"
+
+        rows = process_sync(snapshot_data, max_now=12, max_upcoming=6, dry_run=False)
+        backfill_movies_metadata_from_snapshots()
+        added = sum(1 for r in rows if r.get("status") == "Thêm mới")
+        updated = sum(1 for r in rows if r.get("status") == "Cập nhật")
+        return {
+            "status": "success",
+            "source": sync_source,
+            "source_detail": source_detail,
+            "fallback_reason": fallback_reason,
+            "processed": len(rows),
+            "added": added,
+            "updated": updated,
+            "message": f"Đồng bộ hoàn tất từ {source_detail}: xử lý {len(rows)} phim ({added} thêm mới, {updated} cập nhật).",
+        }
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"Lỗi đồng bộ phim: {e}"})
 
 @app.get("/api/v1/about")
 def about_endpoint():
@@ -1261,15 +1695,21 @@ print("[INFO] Đang tải mô hình YOLO...")
 try:
     default_model_path = os.path.join(os.path.dirname(__file__), "models", "best_head_v2.pt")
     model_path = os.environ.get("CINESIGHT_MODEL", default_model_path)
-    MODEL_CONF = float(os.environ.get("CINESIGHT_CONF", "0.28"))
+    MODEL_CONF = float(os.environ.get("CINESIGHT_CONF", "0.24"))
     MODEL_IMGSZ = int(os.environ.get("CINESIGHT_IMGSZ", "800"))
     model = YOLO(model_path)
     print(f"[OK] Tải mô hình thành công: {model_path} (conf={MODEL_CONF}, imgsz={MODEL_IMGSZ})")
 except Exception as e:
     print(f"[LỖI] Không thể tải mô hình YOLO: {e}")
     model = None
-    MODEL_CONF = 0.28
+    MODEL_CONF = 0.24
     MODEL_IMGSZ = 800
+
+try:
+    bag_verifier = HeadVsBagVerifier()
+except Exception as e:
+    print(f"[CẢNH BÁO] Không khởi tạo được HeadVsBagVerifier: {e}")
+    bag_verifier = None
 
 
 # ---------------------------------------------------------------------------
@@ -1333,6 +1773,16 @@ if os.path.exists(MOBILE_WEB_BUILD_DIR):
         SinglePageApplication(directory=MOBILE_WEB_BUILD_DIR, html=True),
         name='cinesight_mobile_web',
     )
+
+
+@app.get('/calibrator-124', include_in_schema=False)
+def serve_seat_calibrator_124():
+    tool_path = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), '..', 'tools', 'seat_calibrator_rooms_124.html')
+    )
+    if os.path.isfile(tool_path):
+        return FileResponse(tool_path, media_type='text/html')
+    return JSONResponse(status_code=404, content={'error': 'Seat calibrator tool not found'})
 
 
 # ---------------------------------------------------------------------------

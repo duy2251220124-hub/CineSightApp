@@ -1,17 +1,72 @@
-import { useState, useEffect } from 'react';
-import { getRoomsConfig, getRoomSeats, getShowtimes, getTicketsList, getIncidents, analyzeRoom, triggerPreShowScan, API_BASE } from '../api/cineSightApi';
+import { useState, useEffect, useMemo } from 'react';
+import {
+  getRoomsConfig,
+  createRoom,
+  updateRoom,
+  deleteRoom,
+  getRoomSeats,
+  manageRoomSeats,
+  uploadCalibrationImage,
+  getShowtimes,
+  analyzeRoom,
+  triggerPreShowScan,
+  API_BASE,
+} from '../api/cineSightApi';
 import '../styles/dashboard.css';
+
+const SCREEN_TYPES = ['2D Standard', '2D Laser', '3D', 'IMAX 2D', 'IMAX 3D', '4DX', 'VIP Gold Class'];
+const SOUND_SYSTEMS = ['Dolby Digital 7.1', 'Dolby Atmos', 'DTS:X', 'IMAX 12-Channel'];
+
+function getTodayIso() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
 
 export default function Rooms() {
   const [rooms, setRooms] = useState([]);
   const [todayShows, setTodayShows] = useState([]);
   const [loading, setLoading] = useState(false);
-  
-  // Interactive Modals
-  const [inspectRoom, setInspectRoom] = useState(null); // Phòng đang xem sơ đồ ghế
+  const [toast, setToast] = useState(null);
+
+  // Room CRUD Modal (Create / Edit)
+  const [roomFormModal, setRoomFormModal] = useState(null); // { mode: 'create' | 'edit', room?: obj }
+  const [roomForm, setRoomForm] = useState({
+    room_id: '',
+    name: '',
+    screen_type: '2D Standard',
+    sound_system: 'Dolby Digital 7.1',
+    status: 'active',
+    description: '',
+    row_count: 8,
+    seats_per_row: 10,
+    vip_from_row: 6,
+  });
+  const [savingRoom, setSavingRoom] = useState(false);
+
+  // Seat Management Studio Modal (Live View + Seat Editor)
+  const [seatModalRoom, setSeatModalRoom] = useState(null);
+  const [seatModalMode, setSeatModalMode] = useState('live'); // 'live' | 'editor'
+  const [seatCameraView, setSeatCameraView] = useState(false);
+  const [showDisabledSeats, setShowDisabledSeats] = useState(true);
+  const [seatModalShows, setSeatModalShows] = useState([]);
+  const [seatSelectedShowId, setSeatSelectedShowId] = useState('');
+  const [seatData, setSeatData] = useState(null);
   const [loadingSeats, setLoadingSeats] = useState(false);
-  const [calibrationModal, setCalibrationModal] = useState(null); // Modal xem góc camera hiệu chuẩn
-  // Modal Chạy AI Camera thực tế của phòng
+  const [savingSeats, setSavingSeats] = useState(false);
+
+  // Editor state
+  const [selectedSeats, setSelectedSeats] = useState(new Set());
+  const [maintenanceNote, setMaintenanceNote] = useState('');
+  const [addSeatForm, setAddSeatForm] = useState({ row_label: 'A', seat_number: '', seat_tier: 'STANDARD' });
+  const [addRowForm, setAddRowForm] = useState({ row_label: 'M', count: 10, seat_tier: 'STANDARD' });
+
+  // Camera Calibration Modal
+  const [calibrationModal, setCalibrationModal] = useState(null);
+  const [calibUploadFile, setCalibUploadFile] = useState(null);
+  const [calibUploading, setCalibUploading] = useState(false);
+  const [calibImgBust, setCalibImgBust] = useState(Date.now());
+
+  // AI Camera Verification Modal
   const [aiRunModal, setAiRunModal] = useState(null);
   const [aiModalShows, setAiModalShows] = useState([]);
   const [aiSelectedShowId, setAiSelectedShowId] = useState('');
@@ -21,279 +76,360 @@ export default function Rooms() {
   const [aiAnalysisResult, setAiAnalysisResult] = useState(null);
   const [aiError, setAiError] = useState(null);
 
-  // 4 trạng thái màu ghế chuẩn:
-  // - Màu xám: Trống (#1E293B)
-  // - Màu xanh: Đã có người (#2563EB)
-  // - Màu cam: Trục trặc (#F59E0B)
-  // - Màu đỏ: Cảnh báo (#EF4444)
-  const [occupiedSeats, setOccupiedSeats] = useState(new Set()); // Rỗng mặc định (Màu xám: Trống)
-  const [brokenSeats, setBrokenSeats] = useState(new Set()); // Cam: Trục trặc
-  const [warningSeats, setWarningSeats] = useState(new Set()); // Đỏ: Cảnh báo
+  const showToast = (msg, type = 'success') => {
+    setToast({ msg, type });
+    setTimeout(() => setToast(null), 3800);
+  };
 
   const fetchRooms = async () => {
     setLoading(true);
     try {
-      const today = new Date().toISOString().slice(0, 10);
+      const today = getTodayIso();
       const [roomsData, showsData] = await Promise.all([
         getRoomsConfig(),
-        getShowtimes(null, today).catch(() => [])
+        getShowtimes(null, today).catch(() => []),
       ]);
-      setRooms(roomsData);
+      setRooms(roomsData || []);
       setTodayShows(showsData || []);
     } catch (e) {
-      if (e.message !== "API_MISSING") {
-        alert("Lỗi khi tải danh sách phòng: " + e.message);
+      if (e.message !== 'API_MISSING') {
+        showToast('Lỗi khi tải danh sách phòng: ' + (e.response?.data?.error || e.message), 'error');
       }
       setRooms([]);
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   useEffect(() => {
     fetchRooms();
   }, []);
 
-  // Mở sơ đồ ghế 2D của phòng (Khởi tạo toàn bộ 136 ghế là Trống)
-  const handleOpenSeatmap = async (room) => {
-    setInspectRoom(room);
-    setLoadingSeats(true);
-    setOccupiedSeats(new Set());
-    setBrokenSeats(new Set());
-    setWarningSeats(new Set());
-    try {
-      await getRoomSeats(room.room_id);
-      // Nạp danh sách vé đã đặt và sự cố thực tế
-      const [tickets, incidents] = await Promise.all([
-        getTicketsList(room.room_id).catch(() => []),
-        getIncidents({ room_id: room.room_id, status: 'open' }).catch(() => [])
-      ]);
-      const occ = new Set();
-      if (tickets && tickets.length > 0) {
-        tickets.forEach(t => {
-          const sid = t.seat_id || t.seat;
-          if (sid) {
-            occ.add(sid);
-            const m = sid.match(/^([A-Z]+)(\d+)$/);
-            if (m) occ.add(`${m[1]}${parseInt(m[2], 10)}`);
-          }
-        });
-      }
-      setOccupiedSeats(occ);
+  const totalClusterSeats = useMemo(
+    () => rooms.reduce((acc, r) => acc + (Number(r.total_seats) || 0), 0),
+    [rooms]
+  );
 
-      const brk = new Set();
-      const wrn = new Set();
-      if (incidents && incidents.length > 0) {
-        incidents.forEach(inc => {
-          const list = Array.isArray(inc.seat_ids) ? inc.seat_ids : [];
-          if (inc.category === 'seat_damage') {
-            list.forEach(s => {
-              brk.add(s);
-              const m = String(s).match(/^([A-Z]+)(\d+)$/);
-              if (m) brk.add(`${m[1]}${parseInt(m[2], 10)}`);
-            });
-          } else {
-            list.forEach(s => {
-              wrn.add(s);
-              const m = String(s).match(/^([A-Z]+)(\d+)$/);
-              if (m) wrn.add(`${m[1]}${parseInt(m[2], 10)}`);
-            });
-          }
+  // ================= ROOM CRUD HANDLERS =================
+  const openCreateRoomModal = () => {
+    const existingNums = rooms
+      .map(r => parseInt(String(r.room_id || '').replace(/\D+/g, ''), 10))
+      .filter(n => !Number.isNaN(n));
+    const nextNum = existingNums.length ? Math.max(...existingNums) + 1 : 5;
+    setRoomForm({
+      room_id: `room${nextNum}`,
+      name: `Phòng chiếu số ${nextNum}`,
+      screen_type: '2D Standard',
+      sound_system: 'Dolby Digital 7.1',
+      status: 'active',
+      description: '',
+      row_count: 8,
+      seats_per_row: 10,
+      vip_from_row: 6,
+    });
+    setRoomFormModal({ mode: 'create' });
+  };
+
+  const openEditRoomModal = (room) => {
+    setRoomForm({
+      room_id: room.room_id,
+      name: room.name || room.room_id,
+      screen_type: room.screen_type || '2D Standard',
+      sound_system: room.sound_system || 'Dolby Digital 7.1',
+      status: room.status || 'active',
+      description: room.description || '',
+      row_count: room.rows?.length || 8,
+      seats_per_row: 10,
+      vip_from_row: 6,
+    });
+    setRoomFormModal({ mode: 'edit', room });
+  };
+
+  const handleSaveRoom = async (e) => {
+    e.preventDefault();
+    setSavingRoom(true);
+    try {
+      if (roomFormModal.mode === 'create') {
+        const rCount = Math.max(1, Math.min(20, Number(roomForm.row_count) || 8));
+        const sCount = Math.max(1, Math.min(26, Number(roomForm.seats_per_row) || 10));
+        const vipStart = Math.max(1, Math.min(rCount + 1, Number(roomForm.vip_from_row) || 6));
+        const row_spec = Array.from({ length: rCount }, (_, idx) => ({
+          row: String.fromCharCode(65 + idx),
+          count: sCount,
+          tier: idx + 1 >= vipStart ? 'VIP' : 'STANDARD',
+        }));
+        const res = await createRoom({
+          room_id: roomForm.room_id,
+          name: roomForm.name,
+          screen_type: roomForm.screen_type,
+          sound_system: roomForm.sound_system,
+          status: roomForm.status,
+          description: roomForm.description,
+          row_spec,
         });
+        showToast(res.message || 'Đã tạo phòng chiếu mới thành công.');
+      } else {
+        const res = await updateRoom(roomForm.room_id, {
+          name: roomForm.name,
+          screen_type: roomForm.screen_type,
+          sound_system: roomForm.sound_system,
+          status: roomForm.status,
+          description: roomForm.description,
+        });
+        showToast(res.message || 'Đã cập nhật thông tin phòng.');
       }
-      setBrokenSeats(brk);
-      setWarningSeats(wrn);
+      setRoomFormModal(null);
+      await fetchRooms();
     } catch (err) {
-      console.error('Lỗi tải sơ đồ ghế:', err);
+      showToast(err.response?.data?.error || err.message || 'Lỗi lưu thông tin phòng', 'error');
+    } finally {
+      setSavingRoom(false);
+    }
+  };
+
+  const handleDeleteOrCloseRoom = async () => {
+    if (!roomFormModal?.room) return;
+    const target = roomFormModal.room;
+    if (
+      !window.confirm(
+        `Bạn có chắc muốn xóa hoặc tạm đóng "${target.name}"?\n(Nếu phòng đã có lịch sử suất chiếu/vé, hệ thống sẽ tự động chuyển sang trạng thái 'Tạm đóng' để bảo toàn dữ liệu.)`
+      )
+    ) {
+      return;
+    }
+    setSavingRoom(true);
+    try {
+      const res = await deleteRoom(target.room_id);
+      showToast(res.message || 'Đã xử lý phòng thành công.');
+      setRoomFormModal(null);
+      await fetchRooms();
+    } catch (err) {
+      showToast(err.response?.data?.error || err.message || 'Lỗi xóa phòng', 'error');
+    } finally {
+      setSavingRoom(false);
+    }
+  };
+
+  // ================= SEAT MANAGEMENT STUDIO HANDLERS =================
+  const loadSeatStudioData = async (roomId, showId = null) => {
+    setLoadingSeats(true);
+    try {
+      const data = await getRoomSeats(roomId, showId || null);
+      setSeatData(data);
+      if (data?.rows?.length) {
+        setAddSeatForm(prev => ({
+          ...prev,
+          row_label: data.rows.includes(prev.row_label) ? prev.row_label : data.rows[0],
+        }));
+        const lastRow = data.rows[data.rows.length - 1];
+        const nextChar = lastRow && lastRow.length === 1 && lastRow < 'Z'
+          ? String.fromCharCode(lastRow.charCodeAt(0) + 1)
+          : 'M';
+        setAddRowForm(prev => ({ ...prev, row_label: nextChar }));
+      }
+    } catch (err) {
+      showToast(err.response?.data?.error || 'Không thể tải sơ đồ ghế của phòng.', 'error');
     } finally {
       setLoadingSeats(false);
     }
   };
 
+  const handleOpenSeatStudio = async (room, initialMode = 'live') => {
+    setSeatModalRoom(room);
+    setSeatModalMode(initialMode);
+    setSeatCameraView(false);
+    setSelectedSeats(new Set());
+    setMaintenanceNote('');
+    setSeatData(null);
 
+    const today = getTodayIso();
+    let shows = await getShowtimes(room.room_id, today).catch(() => []);
+    if (!shows || shows.length === 0) {
+      shows = await getShowtimes(room.room_id).catch(() => []);
+    }
+    setSeatModalShows(shows || []);
+    const defaultShowId = shows && shows.length > 0 ? shows[0].show_id : '';
+    setSeatSelectedShowId(defaultShowId);
+    await loadSeatStudioData(room.room_id, defaultShowId);
+  };
 
-  // Luân chuyển trạng thái ghế khi bấm: Trống -> Đã có người -> Trục trặc -> Cảnh báo -> Trống
-  const toggleSeatStatus = (seatId) => {
-    const m = seatId.match(/^([A-Z]+)(\d+)$/);
-    const shortId = m ? `${m[1]}${parseInt(m[2], 10)}` : seatId;
-    const padId = m ? `${m[1]}${String(parseInt(m[2], 10)).padStart(2, '0')}` : seatId;
-
-    const isBroken = brokenSeats.has(shortId) || brokenSeats.has(padId);
-    const isWarning = warningSeats.has(shortId) || warningSeats.has(padId);
-    const isOccupied = occupiedSeats.has(shortId) || occupiedSeats.has(padId);
-
-    if (!isBroken && !isWarning && !isOccupied) {
-      // Trống -> Đã có người (Xanh)
-      setOccupiedSeats(prev => new Set([...prev, shortId, padId]));
-    } else if (isOccupied) {
-      // Đã có người -> Trục trặc (Cam)
-      setOccupiedSeats(prev => {
-        const next = new Set(prev);
-        next.delete(shortId);
-        next.delete(padId);
-        return next;
-      });
-      setBrokenSeats(prev => new Set([...prev, shortId, padId]));
-    } else if (isBroken) {
-      // Trục trặc -> Cảnh báo (Đỏ)
-      setBrokenSeats(prev => {
-        const next = new Set(prev);
-        next.delete(shortId);
-        next.delete(padId);
-        return next;
-      });
-      setWarningSeats(prev => new Set([...prev, shortId, padId]));
-    } else if (isWarning) {
-      // Cảnh báo -> Trống (Xám)
-      setWarningSeats(prev => {
-        const next = new Set(prev);
-        next.delete(shortId);
-        next.delete(padId);
-        return next;
-      });
+  const handleSelectStudioShow = async (newShowId) => {
+    setSeatSelectedShowId(newShowId);
+    if (seatModalRoom) {
+      await loadSeatStudioData(seatModalRoom.room_id, newShowId);
     }
   };
 
-  const renderSeatBtn = (seatId, customWidth) => {
-    const m = seatId.match(/^([A-Z]+)(\d+)$/);
-    const shortId = m ? `${m[1]}${parseInt(m[2], 10)}` : seatId;
-    const padId = m ? `${m[1]}${String(parseInt(m[2], 10)).padStart(2, '0')}` : seatId;
-
-    const isBroken = brokenSeats.has(shortId) || brokenSeats.has(padId);
-    const isWarning = warningSeats.has(shortId) || warningSeats.has(padId);
-    const isOccupied = occupiedSeats.has(shortId) || occupiedSeats.has(padId);
-
-    // 4 màu chuẩn: Màu xanh: đã có người, Cam: trục trặc, Đỏ: cảnh báo, Màu xám: trống
-    let bg = '#1E293B';
-    let border = '#334155';
-    let text = '#FFFFFF';
-    let statusLabel = 'Trống';
-
-    if (isWarning) {
-      bg = '#EF4444';
-      border = '#DC2626';
-      text = '#FFFFFF';
-      statusLabel = 'Cảnh báo';
-    } else if (isBroken) {
-      bg = '#F59E0B';
-      border = '#D97706';
-      text = '#FFFFFF';
-      statusLabel = 'Trục trặc';
-    } else if (isOccupied) {
-      bg = '#2563EB';
-      border = '#1D4ED8';
-      text = '#FFFFFF';
-      statusLabel = 'Đã có người';
-    }
-
-    return (
-      <button
-        key={seatId}
-        onClick={() => toggleSeatStatus(seatId)}
-        title={`Ghế ${seatId} - Trạng thái: ${statusLabel}\n(Bấm để đổi trạng thái)`}
-        style={{
-          width: customWidth || 32,
-          height: 24,
-          background: bg,
-          border: `1px solid ${border}`,
-          color: text,
-          borderRadius: 4,
-          fontSize: customWidth ? 8 : 9.5,
-          fontWeight: 700,
-          fontFamily: 'JetBrains Mono, monospace',
-          cursor: 'pointer',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          transition: 'transform 0.1s',
-          padding: 0
-        }}
-      >
-        {seatId}
-      </button>
-    );
+  const toggleSeatSelection = (seatId) => {
+    setSelectedSeats(prev => {
+      const next = new Set(prev);
+      if (next.has(seatId)) next.delete(seatId);
+      else next.add(seatId);
+      return next;
+    });
   };
 
-  const subtractMinutesFromHHMM = (hhmm, mins) => {
-    if (!hhmm || !hhmm.includes(':')) return '--:--';
-    const [h, m] = hhmm.split(':').map(Number);
-    if (Number.isNaN(h) || Number.isNaN(m)) return hhmm;
-    const total = (h * 60 + m - mins + 1440) % 1440;
-    const nh = String(Math.floor(total / 60)).padStart(2, '0');
-    const nm = String(total % 60).padStart(2, '0');
-    return `${nh}:${nm}`;
+  const toggleRowSelection = (rowLabel) => {
+    if (!seatData?.seat_details) return;
+    const rowSeats = seatData.seat_details
+      .filter(s => s.row_label === rowLabel && (showDisabledSeats || s.status !== 'disabled'))
+      .map(s => s.seat_id);
+    if (!rowSeats.length) return;
+    setSelectedSeats(prev => {
+      const allSelected = rowSeats.every(id => prev.has(id));
+      const next = new Set(prev);
+      if (allSelected) {
+        rowSeats.forEach(id => next.delete(id));
+      } else {
+        rowSeats.forEach(id => next.add(id));
+      }
+      return next;
+    });
   };
 
-  const getRoomNextCaptureInfo = (roomId) => {
-    const roomShows = todayShows.filter(s => s.room_id === roomId);
-    if (!roomShows.length) {
-      return {
-        hasShow: false,
-        showId: '',
-        startTime: '--:--',
-        tMinus5: '--:--',
-        tMinus3: '--:--',
-        movieName: 'Chưa có lịch hôm nay',
-      };
+  const executeSeatAction = async (payload, clearSelection = false) => {
+    if (!seatModalRoom) return;
+    setSavingSeats(true);
+    try {
+      const res = await manageRoomSeats(seatModalRoom.room_id, payload);
+      showToast(res.message || 'Đã lưu cập nhật sơ đồ ghế.');
+      if (clearSelection) setSelectedSeats(new Set());
+      await loadSeatStudioData(seatModalRoom.room_id, seatSelectedShowId);
+      await fetchRooms();
+    } catch (err) {
+      showToast(err.response?.data?.error || err.message || 'Lỗi cập nhật sơ đồ ghế', 'error');
+    } finally {
+      setSavingSeats(false);
     }
-    const now = new Date();
-    const nowMin = now.getHours() * 60 + now.getMinutes();
-    const upcoming =
-      roomShows.find(s => {
-        const st = s.start_time || (s.show_id?.includes('T') ? s.show_id.split('T')[1] : '');
-        if (!st || !st.includes(':')) return false;
-        const [sh, sm] = st.split(':').map(Number);
-        return sh * 60 + sm >= nowMin - 5;
-      }) || roomShows[0];
+  };
 
-    const startTime = upcoming.start_time || (upcoming.show_id?.includes('T') ? upcoming.show_id.split('T')[1] : '19:30');
+  const handleBatchUpdateSeats = (updates) => {
+    if (selectedSeats.size === 0) {
+      showToast('Hãy bấm chọn ít nhất 1 ghế hoặc bấm tên hàng ghế (A, B, C...) trước.', 'error');
+      return;
+    }
+    executeSeatAction({
+      action: 'update_seats',
+      seat_ids: Array.from(selectedSeats),
+      ...updates,
+    });
+  };
+
+  const handleDeleteSelectedSeats = () => {
+    if (selectedSeats.size === 0) return;
+    const list = Array.from(selectedSeats).sort();
+    if (
+      !window.confirm(
+        `Xác nhận XÓA vĩnh viễn ${list.length} ghế (${list.slice(0, 10).join(', ')}${list.length > 10 ? '...' : ''}) khỏi sơ đồ phòng?\n(Ghế đang có vé từ hôm nay trở đi sẽ được hệ thống chặn xóa tự động.)`
+      )
+    ) {
+      return;
+    }
+    executeSeatAction({ action: 'delete_seats', seat_ids: list }, true);
+  };
+
+  const handleAddSingleSeat = (e) => {
+    e.preventDefault();
+    executeSeatAction({
+      action: 'add_seat',
+      row_label: addSeatForm.row_label,
+      seat_number: addSeatForm.seat_number ? Number(addSeatForm.seat_number) : null,
+      seat_tier: addSeatForm.seat_tier,
+    });
+    setAddSeatForm(prev => ({ ...prev, seat_number: '' }));
+  };
+
+  const handleAddNewRow = (e) => {
+    e.preventDefault();
+    executeSeatAction({
+      action: 'add_row',
+      row_label: addRowForm.row_label,
+      count: Number(addRowForm.count),
+      seat_tier: addRowForm.seat_tier,
+    });
+  };
+
+  // Build structured 2D matrix from seatData.seat_details (dynamic for ANY room!)
+  const seatMatrix = useMemo(() => {
+    if (!seatData?.seat_details?.length) return { rows: [], maxCols: 0 };
+    const mapByRow = {};
+    let maxCol = 0;
+    seatData.seat_details.forEach(s => {
+      if (!showDisabledSeats && seatModalMode === 'live' && s.status === 'disabled') return;
+      if (!showDisabledSeats && seatModalMode === 'editor' && s.status === 'disabled') return;
+      maxCol = Math.max(maxCol, s.col_index || 0);
+      if (!mapByRow[s.row_label]) mapByRow[s.row_label] = {};
+      mapByRow[s.row_label][s.col_index] = s;
+    });
+    const rowLabels = Object.keys(mapByRow).sort();
+    const orderedRows = seatCameraView ? [...rowLabels].reverse() : rowLabels;
     return {
-      hasShow: true,
-      showId: upcoming.show_id,
-      startTime,
-      tMinus5: subtractMinutesFromHHMM(startTime, 5),
-      tMinus3: subtractMinutesFromHHMM(startTime, 3),
-      movieName: upcoming.movie_name || upcoming.title_vi || 'Suất chiếu',
+      rows: orderedRows.map(rl => ({ rowLabel: rl, colsMap: mapByRow[rl] })),
+      maxCols: maxCol + 1,
     };
+  }, [seatData, seatCameraView, showDisabledSeats, seatModalMode]);
+
+  const seatSummary = useMemo(() => {
+    const list = seatData?.seat_details || [];
+    let active = 0, maint = 0, disabled = 0, vip = 0, couple = 0, occ = 0, warn = 0, uncalib = 0;
+    list.forEach(s => {
+      if (s.status === 'disabled') {
+        disabled++;
+        return;
+      }
+      if (s.status === 'maintenance') maint++;
+      else active++;
+      if (s.seat_tier === 'VIP') vip++;
+      if (s.seat_tier === 'COUPLE') couple++;
+      if (s.is_occupied) occ++;
+      if (s.is_warning) warn++;
+      if (!s.has_polygon) uncalib++;
+    });
+    return { active, maint, disabled, vip, couple, occ, warn, uncalib, total: active + maint };
+  }, [seatData]);
+
+  // ================= CALIBRATION UPLOAD HANDLER =================
+  const handleUploadCalibImage = async () => {
+    if (!calibrationModal || !calibUploadFile) return;
+    setCalibUploading(true);
+    try {
+      const res = await uploadCalibrationImage(calibrationModal.roomId, calibUploadFile);
+      showToast(res.message || 'Đã cập nhật ảnh hiệu chuẩn camera.');
+      setCalibUploadFile(null);
+      setCalibImgBust(Date.now());
+      await fetchRooms();
+    } catch (err) {
+      showToast(err.response?.data?.error || err.message || 'Lỗi tải ảnh hiệu chuẩn', 'error');
+    } finally {
+      setCalibUploading(false);
+    }
   };
 
-  // Mở modal Chạy AI cho một phòng cụ thể (có thể tự động chạy giả lập T-3 ngay nếu truyền autoOffset)
-  const handleOpenAiModal = async (roomId, roomDisplayName, autoOffset = null) => {
-    setAiRunModal({ roomId, name: roomDisplayName });
+  // ================= AI VERIFICATION HANDLERS =================
+  const handleOpenAiModal = async (room) => {
+    setAiRunModal({ roomId: room.room_id, name: room.name });
     setAiAnalysisResult(null);
     setAiError(null);
     setAiImageFile(null);
     setAiImagePreview(null);
     try {
-      const today = new Date().toISOString().slice(0, 10);
-      let shows = await getShowtimes(roomId, today).catch(() => []);
+      const today = getTodayIso();
+      let shows = await getShowtimes(room.room_id, today).catch(() => []);
       if (!shows || shows.length === 0) {
-        shows = await getShowtimes(roomId).catch(() => []);
+        shows = await getShowtimes(room.room_id).catch(() => []);
       }
       const list = shows || [];
       setAiModalShows(list);
-      let chosenShowId = '';
-      if (list.length > 0) {
-        const nextInfo = getRoomNextCaptureInfo(roomId);
-        const matched = list.find(s => s.show_id === nextInfo.showId) || list[0];
-        chosenShowId = matched.show_id;
-        setAiSelectedShowId(chosenShowId);
-      } else {
-        setAiSelectedShowId('');
-      }
-      if (autoOffset !== null && chosenShowId) {
-        await handleTriggerTimeWarp(roomId, chosenShowId, autoOffset);
-      }
+      setAiSelectedShowId(list.length > 0 ? list[0].show_id : '');
     } catch (e) {
-      console.error('Lỗi tải danh sách suất chiếu cho AI modal:', e);
+      console.error('Lỗi tải danh sách suất chiếu:', e);
     }
   };
 
-  // Chế độ 2: Giả lập tua đồng hồ đến mốc T-5 hoặc T-3 phút trước giờ chiếu
   const handleTriggerTimeWarp = async (roomIdOverride = null, showIdOverride = null, offsetMinutes = -3) => {
     const targetRoom = roomIdOverride || aiRunModal?.roomId;
     const targetShow = showIdOverride || aiSelectedShowId;
-    if (!targetRoom) return;
-    if (!targetShow) {
+    if (!targetRoom || !targetShow) {
       setAiError('Vui lòng chọn suất chiếu trước khi kích hoạt mốc T-3 / T-5.');
       return;
     }
@@ -309,15 +445,9 @@ export default function Rooms() {
     }
   };
 
-  // Chế độ 3: Thực thi phân tích ảnh camera thủ công (Manual Override)
   const handleExecuteAi = async () => {
-    if (!aiRunModal) return;
-    if (!aiSelectedShowId) {
-      setAiError('Vui lòng chọn suất chiếu trước khi chạy phân tích AI.');
-      return;
-    }
-    if (!aiImageFile) {
-      setAiError('Vui lòng chọn file ảnh snapshot từ camera CCTV phòng chiếu.');
+    if (!aiRunModal || !aiSelectedShowId || !aiImageFile) {
+      setAiError('Vui lòng chọn đầy đủ suất chiếu và tệp ảnh camera.');
       return;
     }
     setAiAnalyzing(true);
@@ -332,20 +462,16 @@ export default function Rooms() {
     }
   };
 
-  const getRoomDisplayName = (roomId) => {
-    switch (roomId) {
-      case 'room1': return 'Phòng chiếu số 1';
-      case 'room2': return 'Phòng chiếu số 2';
-      case 'room3': return 'Phòng chiếu số 3';
-      case 'room4': return 'Phòng chiếu số 4';
-      default: return 'Phòng chiếu số 1';
+  const getRoomOperationalBadge = (room) => {
+    if (room.status === 'closed') {
+      return { text: 'TẠM ĐÓNG', bg: '#FEE2E2', color: '#B91C1C', border: '#FECACA' };
     }
-  };
-
-  const getRoomStatus = (roomId) => {
-    const roomShows = todayShows.filter(s => s.room_id === roomId);
+    if (room.status === 'maintenance') {
+      return { text: 'ĐANG BẢO TRÌ', bg: '#FEF3C7', color: '#B45309', border: '#FDE68A' };
+    }
+    const roomShows = todayShows.filter(s => s.room_id === room.room_id);
     if (!roomShows.length) {
-      return { text: 'CHƯA CÓ SUẤT CHIẾU', type: 'unknown' };
+      return { text: 'CHƯA CÓ LỊCH HÔM NAY', bg: '#F1F5F9', color: '#64748B', border: '#CBD5E1' };
     }
     const now = new Date();
     const nowMinutes = now.getHours() * 60 + now.getMinutes();
@@ -353,57 +479,207 @@ export default function Rooms() {
       if (!s.start_time || !s.end_time) return false;
       const [sh, sm] = s.start_time.split(':').map(Number);
       const [eh, em] = s.end_time.split(':').map(Number);
-      return nowMinutes >= (sh * 60 + sm) && nowMinutes <= (eh * 60 + em);
+      const endM = eh * 60 + em < sh * 60 + sm ? eh * 60 + em + 1440 : eh * 60 + em;
+      return nowMinutes >= sh * 60 + sm && nowMinutes <= endM;
     });
-
     if (currentPlaying) {
-      return { text: `ĐANG CHIẾU: ${currentPlaying.movie_name || 'Phim'}`, type: 'active' };
+      return { text: `ĐANG CHIẾU: ${currentPlaying.movie_name || 'Phim'}`, bg: '#EFF6FF', color: '#2563EB', border: '#BFDBFE' };
     }
-    return { text: 'SẴN SÀNG', type: 'ready' };
+    return { text: 'SẴN SÀNG HOẠT ĐỘNG', bg: '#DCFCE7', color: '#15803D', border: '#BBF7D0' };
   };
 
-  const getStatusBadgeStyle = (statusType) => {
-    switch (statusType) {
-      case 'active':
-        return { background: '#EFF6FF', color: '#2563EB', border: '1px solid #BFDBFE' };
-      case 'ready':
-        return { background: '#DCFCE7', color: '#15803D', border: '1px solid #BBF7D0' };
-      default:
-        return { background: '#F1F5F9', color: '#64748B', border: '1px solid #CBD5E1' };
+  const renderSeatTile = (seat) => {
+    const isEditor = seatModalMode === 'editor';
+    const isSelected = selectedSeats.has(seat.seat_id);
+    const tier = (seat.seat_tier || 'STANDARD').toUpperCase();
+    const st = seat.status || 'active';
+
+    let bg = '#1E293B';
+    let border = '#334155';
+    let color = '#FFFFFF';
+    let opacity = 1;
+
+    if (st === 'disabled') {
+      bg = '#F1F5F9';
+      border = '#CBD5E1';
+      color = '#94A3B8';
+      opacity = 0.6;
+    } else if (st === 'maintenance' || (!isEditor && seat.has_open_damage_incident)) {
+      bg = '#F59E0B';
+      border = '#D97706';
+    } else if (!isEditor && seat.is_warning) {
+      bg = '#EF4444';
+      border = '#DC2626';
+    } else if (!isEditor && seat.is_missing) {
+      bg = '#EAB308';
+      border = '#CA8A04';
+      color = '#0F172A';
+    } else if (!isEditor && seat.is_occupied) {
+      bg = '#2563EB';
+      border = '#1D4ED8';
+    } else if (tier === 'VIP') {
+      bg = '#312E81';
+      border = '#F59E0B';
+    } else if (tier === 'COUPLE') {
+      bg = '#701A75';
+      border = '#E879F9';
     }
+
+    const tileW = seatMatrix.maxCols > 16 ? 29 : 34;
+
+    return (
+      <button
+        key={seat.seat_id}
+        type="button"
+        onClick={() => {
+          if (isEditor) toggleSeatSelection(seat.seat_id);
+          else {
+            showToast(
+              `Ghế ${seat.seat_id} • Hạng ${tier} • ${
+                st === 'maintenance'
+                  ? `Bảo trì${seat.note ? ': ' + seat.note : ''}`
+                  : st === 'disabled'
+                  ? 'Đã ẩn (Lối đi)'
+                  : seat.is_warning
+                  ? 'Cảnh báo AI (Ngồi sai/Không vé)'
+                  : seat.is_occupied
+                  ? 'Đã soát vé hợp lệ'
+                  : 'Ghế trống'
+              }${!seat.has_polygon ? ' • Chưa có tọa độ Polygon AI' : ''}`
+            );
+          }
+        }}
+        title={`Ghế ${seat.seat_id} | Hạng: ${tier} | Trạng thái: ${st}${seat.note ? ` (${seat.note})` : ''}${!seat.has_polygon ? ' | Chưa hiệu chuẩn AI' : ''}`}
+        style={{
+          width: tileW,
+          height: 26,
+          background: bg,
+          border: isSelected ? '2px solid #06B6D4' : `1.5px solid ${border}`,
+          borderStyle: st === 'disabled' ? 'dashed' : 'solid',
+          color,
+          opacity,
+          borderRadius: 4,
+          fontSize: seatMatrix.maxCols > 16 ? 8.5 : 9.5,
+          fontWeight: 700,
+          fontFamily: 'JetBrains Mono, monospace',
+          cursor: 'pointer',
+          position: 'relative',
+          padding: 0,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          boxShadow: isSelected ? '0 0 0 2px rgba(6, 182, 212, 0.35)' : 'none',
+          transform: isSelected ? 'scale(1.06)' : 'none',
+          transition: 'all 0.1s ease',
+        }}
+      >
+        {seat.seat_id}
+        {/* Dấu chấm cam nếu ghế chưa có tọa độ Polygon AI */}
+        {st !== 'disabled' && !seat.has_polygon && (
+          <span
+            style={{
+              position: 'absolute',
+              top: 1,
+              right: 1,
+              width: 5,
+              height: 5,
+              borderRadius: '50%',
+              background: '#FB923C',
+            }}
+          />
+        )}
+      </button>
+    );
   };
 
   return (
-    <div style={{
-      display: 'flex',
-      flexDirection: 'column',
-      height: '100%',
-      padding: '16px 20px',
-      boxSizing: 'border-box',
-      gap: 14,
-      background: 'var(--bg-dark)',
-      color: 'var(--text-main)',
-      overflowY: 'auto'
-    }}>
-      {/* 1. HEADER TRANG */}
-      <header style={{
+    <div
+      style={{
         display: 'flex',
-        justifyContent: 'space-between',
-        alignItems: 'center',
-        background: '#FFFFFF',
-        padding: '10px 18px',
-        borderRadius: 8,
-        border: '1px solid #CBD5E1',
-        boxShadow: '0 1px 3px rgba(15, 23, 42, 0.08)',
-        flexShrink: 0
-      }}>
-        <div>
+        flexDirection: 'column',
+        height: '100%',
+        padding: '16px 20px',
+        boxSizing: 'border-box',
+        gap: 14,
+        background: 'var(--bg-dark)',
+        color: 'var(--text-main)',
+        overflowY: 'auto',
+      }}
+    >
+      {/* TOAST THÔNG BÁO */}
+      {toast && (
+        <div
+          style={{
+            position: 'fixed',
+            top: 20,
+            right: 24,
+            background: toast.type === 'error' ? '#991B1B' : '#0F172A',
+            color: '#FFFFFF',
+            padding: '10px 18px',
+            borderRadius: 8,
+            fontSize: 12.5,
+            fontWeight: 600,
+            boxShadow: '0 10px 25px rgba(0,0,0,0.2)',
+            zIndex: 11000,
+            border: toast.type === 'error' ? '1px solid #FCA5A5' : '1px solid #334155',
+            maxWidth: 460,
+          }}
+        >
+          {toast.msg}
+        </div>
+      )}
+
+      {/* 1. HEADER */}
+      <header
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 10,
+          background: '#FFFFFF',
+          padding: '12px 18px',
+          borderRadius: 8,
+          border: '1px solid #CBD5E1',
+          boxShadow: '0 1px 3px rgba(15, 23, 42, 0.08)',
+          flexShrink: 0,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
           <div style={{ fontSize: 17, fontWeight: 800, color: 'var(--brand-blue)', letterSpacing: '-0.3px' }}>
-            TRUNG TÂM VẬN HÀNH PHÒNG CHIẾU
+            QUẢN LÝ PHÒNG CHIẾU &amp; SƠ ĐỒ GHẾ
           </div>
+          <span
+            style={{
+              fontSize: 11.5,
+              fontWeight: 700,
+              background: '#EFF6FF',
+              color: '#1D4ED8',
+              border: '1px solid #BFDBFE',
+              padding: '3px 10px',
+              borderRadius: 999,
+            }}
+          >
+            {rooms.length} phòng • {totalClusterSeats} ghế
+          </span>
         </div>
 
-        <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <button
+            onClick={openCreateRoomModal}
+            style={{
+              background: 'var(--brand-blue)',
+              border: '1px solid #1D4ED8',
+              color: '#FFFFFF',
+              padding: '7px 14px',
+              borderRadius: 6,
+              fontSize: 12.5,
+              fontWeight: 700,
+              cursor: 'pointer',
+            }}
+          >
+            + Thêm phòng chiếu
+          </button>
           <button
             onClick={fetchRooms}
             disabled={loading}
@@ -411,140 +687,176 @@ export default function Rooms() {
               background: '#FFFFFF',
               border: '1px solid #CBD5E1',
               color: '#0F172A',
-              padding: '6px 16px',
+              padding: '7px 14px',
               borderRadius: 6,
               fontSize: 12.5,
               fontWeight: 700,
               cursor: 'pointer',
-              transition: 'all 0.15s ease'
             }}
-            onMouseEnter={e => { e.currentTarget.style.backgroundColor = '#F1F5F9'; }}
-            onMouseLeave={e => { e.currentTarget.style.backgroundColor = '#FFFFFF'; }}
           >
-            {loading ? 'ĐANG TẢI...' : 'TẢI LẠI TRẠNG THÁI'}
+            {loading ? 'Đang tải...' : 'Tải lại'}
           </button>
         </div>
       </header>
 
-
-      {/* 3. KHỐI 4 THẺ TRUNG TÂM VẬN HÀNH PHÒNG CHIẾU (2 TRÊN 2 DƯỚI - 2x2 GRID) */}
-      <div style={{
-        display: 'grid',
-        gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-        gap: 16,
-        flex: 1
-      }}>
-        {['room1', 'room2', 'room3', 'room4'].map((rid) => {
-          const roomDisplayName = getRoomDisplayName(rid);
-          const roomObj = rooms.find(r => r.room_id === rid) || { total_seats: 136, is_calibrated: true };
-          const statusObj = getRoomStatus(rid);
-          const badgeStyle = getStatusBadgeStyle(statusObj.type);
+      {/* 2. LƯỚI THẺ PHÒNG CHIẾU ĐỘNG TỪ SQLITE */}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fill, minmax(460px, 1fr))',
+          gap: 16,
+          alignContent: 'start',
+        }}
+      >
+        {rooms.map((room) => {
+          const badge = getRoomOperationalBadge(room);
+          const showsTodayCount = todayShows.filter(s => s.room_id === room.room_id).length;
+          const rowRange =
+            room.rows && room.rows.length > 0
+              ? `${room.rows.length} hàng (${room.rows[0]}–${room.rows[room.rows.length - 1]})`
+              : 'Chưa có ghế';
 
           return (
             <div
-              key={rid}
+              key={room.room_id}
               style={{
                 background: '#FFFFFF',
                 borderRadius: 10,
-                border: '1px solid #CBD5E1',
-                padding: '16px 20px',
+                border: room.status === 'active' ? '1px solid #CBD5E1' : '1.5px dashed #F59E0B',
+                padding: '16px 18px',
                 display: 'flex',
                 flexDirection: 'column',
                 justifyContent: 'space-between',
-                boxShadow: '0 1px 3px rgba(15, 23, 42, 0.08)'
+                gap: 12,
+                boxShadow: '0 1px 3px rgba(15, 23, 42, 0.08)',
+                opacity: room.status === 'closed' ? 0.78 : 1,
               }}
             >
-              {/* PHẦN THÔNG TIN THỰC TẾ CỦA PHÒNG */}
               <div>
-                {/* Tiêu đề phòng & Trạng thái hoạt động */}
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                {/* Tiêu đề & Badge trạng thái */}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 10 }}>
                   <div>
-                    <div style={{ fontSize: 16, fontWeight: 800, color: '#0F172A', letterSpacing: '-0.3px' }}>
-                      {roomDisplayName}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: 16, fontWeight: 800, color: '#0F172A' }}>{room.name}</span>
+                      <code style={{ fontSize: 11, background: '#F1F5F9', color: '#475569', padding: '1px 6px', borderRadius: 4 }}>
+                        {room.room_id}
+                      </code>
+                      <span
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: 700,
+                          background: '#EEF2FF',
+                          color: '#4338CA',
+                          padding: '2px 7px',
+                          borderRadius: 4,
+                        }}
+                      >
+                        {room.screen_type || '2D Standard'}
+                      </span>
                     </div>
-                    <div style={{ fontSize: 12, color: '#64748B', marginTop: 2 }}>
-                      {roomObj.total_seats || 136} ghế • {roomObj.rows ? `${roomObj.rows.length} hàng (${roomObj.rows[0]} - ${roomObj.rows[roomObj.rows.length - 1]})` : (rid === 'room3' ? '10 hàng (A - J)' : '12 hàng (A - L)')}
+                    <div style={{ fontSize: 12, color: '#64748B', marginTop: 3 }}>
+                      {room.sound_system || 'Dolby Digital 7.1'} • {rowRange}
                     </div>
                   </div>
 
-                  <span style={{
-                    fontSize: 11.5,
-                    fontWeight: 700,
-                    padding: '3px 10px',
-                    borderRadius: 4,
-                    ...badgeStyle,
-                    whiteSpace: 'nowrap',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 6
-                  }}>
-                    <span style={{
-                      width: 6,
-                      height: 6,
-                      borderRadius: '50%',
-                      backgroundColor: badgeStyle.color
-                    }} />
-                    {statusObj.text}
+                  <span
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 700,
+                      padding: '3px 9px',
+                      borderRadius: 4,
+                      background: badge.bg,
+                      color: badge.color,
+                      border: `1px solid ${badge.border}`,
+                      whiteSpace: 'nowrap',
+                      maxWidth: 210,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                    title={badge.text}
+                  >
+                    ● {badge.text}
                   </span>
                 </div>
 
-                {/* Thông tin thật: Lịch chiếu trong ngày & Cấu hình AI */}
-                <div style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-                  gap: '10px 16px',
-                  padding: '12px 14px',
-                  background: '#F8FAFC',
-                  borderRadius: 6,
-                  border: '1px solid #E2E8F0',
-                  marginBottom: 14
-                }}>
+                {/* 4 chỉ số vận hành thực tế */}
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+                    gap: '10px 14px',
+                    padding: '10px 12px',
+                    background: '#F8FAFC',
+                    borderRadius: 8,
+                    border: '1px solid #E2E8F0',
+                  }}
+                >
                   <div>
-                    <span style={{ fontSize: 11, color: '#64748B', fontWeight: 600, textTransform: 'uppercase', display: 'block', marginBottom: 2 }}>
-                      Lịch chiếu hôm nay
+                    <span style={{ fontSize: 10.5, color: '#64748B', fontWeight: 700, textTransform: 'uppercase', display: 'block' }}>
+                      Ghế hoạt động
                     </span>
                     <strong style={{ fontSize: 13, color: '#0F172A' }}>
-                      {todayShows.filter(s => s.room_id === rid).length} suất chiếu
+                      {room.active_seats}/{room.total_seats} ghế
+                    </strong>
+                    {room.maintenance_seats > 0 && (
+                      <span style={{ marginLeft: 6, fontSize: 11, color: '#D97706', fontWeight: 700 }}>
+                        ({room.maintenance_seats} bảo trì)
+                      </span>
+                    )}
+                  </div>
+
+                  <div>
+                    <span style={{ fontSize: 10.5, color: '#64748B', fontWeight: 700, textTransform: 'uppercase', display: 'block' }}>
+                      Phân hạng ghế
+                    </span>
+                    <strong style={{ fontSize: 12.5, color: '#334155' }}>
+                      {room.standard_seats} Thường • <span style={{ color: '#B45309' }}>{room.vip_seats} VIP</span>
+                      {room.couple_seats > 0 && <span style={{ color: '#9333EA' }}> • {room.couple_seats} Đôi</span>}
                     </strong>
                   </div>
 
                   <div>
-                    <span style={{ fontSize: 11, color: '#64748B', fontWeight: 600, textTransform: 'uppercase', display: 'block', marginBottom: 2 }}>
-                      Dữ liệu ghế AI
+                    <span style={{ fontSize: 10.5, color: '#64748B', fontWeight: 700, textTransform: 'uppercase', display: 'block' }}>
+                      Lịch chiếu hôm nay
                     </span>
-                    <strong style={{ fontSize: 13, color: roomObj.is_calibrated ? '#15803D' : '#D97706' }}>
-                      {roomObj.is_calibrated ? 'Đã hiệu chuẩn' : 'Chưa có dữ liệu'}
+                    <strong style={{ fontSize: 13, color: '#0F172A' }}>{showsTodayCount} suất chiếu</strong>
+                  </div>
+
+                  <div>
+                    <span style={{ fontSize: 10.5, color: '#64748B', fontWeight: 700, textTransform: 'uppercase', display: 'block' }}>
+                      Hiệu chuẩn AI Camera
+                    </span>
+                    <strong style={{ fontSize: 12.5, color: room.uncalibrated_seats === 0 && room.is_calibrated ? '#15803D' : '#D97706' }}>
+                      {room.calibrated_seats}/{room.total_seats} ghế có Polygon
                     </strong>
                   </div>
                 </div>
               </div>
 
-              {/* Các thao tác (3 nút gọn gàng, rõ ràng) */}
-              <div style={{ display: 'flex', gap: 8 }}>
+              {/* Thanh nút thao tác quản trị */}
+              <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap' }}>
                 <button
-                  onClick={() => handleOpenSeatmap({ room_id: rid, name: roomDisplayName, total_seats: roomObj.total_seats || 136 })}
+                  onClick={() => handleOpenSeatStudio(room, 'editor')}
                   style={{
-                    flex: 1,
+                    flex: 1.35,
+                    minWidth: 135,
                     height: 34,
-                    background: '#FFFFFF',
-                    border: '1px solid #CBD5E1',
-                    color: '#0F172A',
+                    background: '#EFF6FF',
+                    border: '1px solid #93C5FD',
+                    color: '#1D4ED8',
                     borderRadius: 6,
                     fontSize: 12,
                     fontWeight: 700,
                     cursor: 'pointer',
-                    transition: 'all 0.15s ease'
                   }}
-                  onMouseEnter={e => { e.currentTarget.style.backgroundColor = '#F1F5F9'; }}
-                  onMouseLeave={e => { e.currentTarget.style.backgroundColor = '#FFFFFF'; }}
                 >
-                  Sơ đồ ghế 2D
+                  Sơ đồ &amp; Sửa ghế
                 </button>
-
                 <button
-                  onClick={() => setCalibrationModal({ roomId: rid, name: roomDisplayName })}
+                  onClick={() => openEditRoomModal(room)}
                   style={{
                     flex: 1,
+                    minWidth: 96,
                     height: 34,
                     background: '#FFFFFF',
                     border: '1px solid #CBD5E1',
@@ -553,18 +865,36 @@ export default function Rooms() {
                     fontSize: 12,
                     fontWeight: 700,
                     cursor: 'pointer',
-                    transition: 'all 0.15s ease'
                   }}
-                  onMouseEnter={e => { e.currentTarget.style.backgroundColor = '#F1F5F9'; }}
-                  onMouseLeave={e => { e.currentTarget.style.backgroundColor = '#FFFFFF'; }}
+                >
+                  Cài đặt phòng
+                </button>
+                <button
+                  onClick={() => {
+                    setCalibUploadFile(null);
+                    setCalibImgBust(Date.now());
+                    setCalibrationModal({ roomId: room.room_id, name: room.name });
+                  }}
+                  style={{
+                    flex: 1,
+                    minWidth: 96,
+                    height: 34,
+                    background: '#FFFFFF',
+                    border: '1px solid #CBD5E1',
+                    color: '#0F172A',
+                    borderRadius: 6,
+                    fontSize: 12,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
                 >
                   Ảnh Camera
                 </button>
-
                 <button
-                  onClick={() => handleOpenAiModal(rid, roomDisplayName, null)}
+                  onClick={() => handleOpenAiModal(room)}
                   style={{
-                    flex: 1.1,
+                    flex: 1,
+                    minWidth: 96,
                     height: 34,
                     background: 'var(--brand-blue)',
                     border: '1px solid #1D4ED8',
@@ -573,10 +903,7 @@ export default function Rooms() {
                     fontSize: 12,
                     fontWeight: 700,
                     cursor: 'pointer',
-                    transition: 'all 0.15s ease'
                   }}
-                  onMouseEnter={e => { e.currentTarget.style.backgroundColor = '#1D4ED8'; }}
-                  onMouseLeave={e => { e.currentTarget.style.backgroundColor = 'var(--brand-blue)'; }}
                 >
                   Đối soát AI
                 </button>
@@ -586,233 +913,739 @@ export default function Rooms() {
         })}
       </div>
 
-      {/* 4. MODAL XEM SƠ ĐỒ GHẾ 2D TƯƠNG TÁC */}
-      {inspectRoom && (
+      {/* ================= MODAL 1: THÊM / CÀI ĐẶT PHÒNG CHIẾU ================= */}
+      {roomFormModal && (
         <div
           style={{
             position: 'fixed',
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
+            inset: 0,
             background: 'rgba(15, 23, 42, 0.45)',
             backdropFilter: 'blur(3px)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
             zIndex: 9999,
-            padding: 20
+            padding: 16,
           }}
-          onClick={() => setInspectRoom(null)}
+          onClick={() => setRoomFormModal(null)}
         >
           <div
             style={{
               background: '#FFFFFF',
               borderRadius: 12,
               border: '1px solid #CBD5E1',
-              width: 660,
+              width: 540,
               maxWidth: '96vw',
-              display: 'flex',
-              flexDirection: 'column',
               overflow: 'hidden',
               boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.15)',
             }}
             onClick={e => e.stopPropagation()}
           >
-            {/* Header Modal */}
-            <div style={{ padding: '10px 18px', background: '#F8FAFC', borderBottom: '1px solid #CBD5E1', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div>
-                <div style={{ fontWeight: 800, fontSize: 15, color: '#0F172A' }}>
-                  SƠ ĐỒ GHẾ 2D: {inspectRoom.name} ({inspectRoom.total_seats || (inspectRoom.room_id?.includes('3') ? 132 : 136)} GHẾ)
-                </div>
-                <div style={{ fontSize: 11, color: '#475569', marginTop: 1 }}>
-                  {inspectRoom.room_id?.includes('3') ? 'Hàng A - J (132 ghế chuẩn đối chiếu camera an ninh)' : 'Hàng A - L (136 ghế chuẩn đối chiếu camera an ninh)'} • Nhấn vào ghế để đổi trạng thái
-                </div>
+            <div style={{ padding: '12px 18px', background: '#F8FAFC', borderBottom: '1px solid #CBD5E1', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ fontWeight: 800, fontSize: 15, color: '#0F172A' }}>
+                {roomFormModal.mode === 'create' ? 'THÊM PHÒNG CHIẾU MỚI' : `CÀI ĐẶT PHÒNG: ${roomFormModal.room?.name}`}
               </div>
-              <button
-                onClick={() => setInspectRoom(null)}
-                style={{ background: 'transparent', border: 'none', color: '#64748B', fontSize: 18, cursor: 'pointer', fontWeight: 700 }}
-              >
-                ✕
-              </button>
+              <button onClick={() => setRoomFormModal(null)} style={{ background: 'transparent', border: 'none', fontSize: 18, color: '#64748B', cursor: 'pointer' }}>✕</button>
             </div>
 
-            {/* Thân sơ đồ ghế - KHÔNG SCROLL */}
-            <div style={{ padding: '10px 16px 14px', textAlign: 'center', overflow: 'hidden' }}>
-              {/* CHÚ THÍCH MÀU SẮC GHẾ SOC SẮC NÉT Ở TRÊN ĐẦU */}
-              <div style={{
-                display: 'flex',
-                justifyContent: 'center',
-                gap: 16,
-                marginBottom: 10,
-                padding: '6px 12px',
-                background: '#F8FAFC',
-                borderRadius: 6,
-                border: '1px solid #E2E8F0',
-                fontSize: 11.5,
-                fontWeight: 600,
-                color: '#334155'
-              }}>
-                <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                  <span style={{ width: 11, height: 11, background: '#1E293B', border: '1px solid #334155', borderRadius: 2 }} />
-                  Trống
-                </span>
-                <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                  <span style={{ width: 11, height: 11, background: '#2563EB', border: '1px solid #1D4ED8', borderRadius: 2 }} />
-                  Đã có người ({occupiedSeats.size})
-                </span>
-                <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                  <span style={{ width: 11, height: 11, background: '#F59E0B', border: '1px solid #D97706', borderRadius: 2 }} />
-                  Trục trặc ({brokenSeats.size})
-                </span>
-                <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                  <span style={{ width: 11, height: 11, background: '#EF4444', border: '1px solid #DC2626', borderRadius: 2 }} />
-                  Cảnh báo AI ({warningSeats.size})
-                </span>
+            <form onSubmit={handleSaveRoom} style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.6fr', gap: 10 }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 4 }}>Mã phòng (ID)</label>
+                  <input
+                    type="text"
+                    value={roomForm.room_id}
+                    disabled={roomFormModal.mode === 'edit'}
+                    onChange={e => setRoomForm({ ...roomForm, room_id: e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '') })}
+                    className="soc-input"
+                    style={{ width: '100%', boxSizing: 'border-box', fontFamily: 'JetBrains Mono, monospace' }}
+                    placeholder="room5"
+                    required
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 4 }}>Tên hiển thị phòng</label>
+                  <input
+                    type="text"
+                    value={roomForm.name}
+                    onChange={e => setRoomForm({ ...roomForm, name: e.target.value })}
+                    className="soc-input"
+                    style={{ width: '100%', boxSizing: 'border-box' }}
+                    placeholder="Phòng chiếu số 5 (IMAX)"
+                    required
+                  />
+                </div>
               </div>
 
-              {/* THANH MÀN HÌNH CHIẾU TINH TẾ, KHÔNG GLOW LÒE LOẸT */}
-              <div style={{
-                height: 4,
-                background: 'var(--brand-blue)',
-                borderRadius: 2,
-                width: '60%',
-                margin: '0 auto 6px auto',
-                opacity: 0.9
-              }} />
-              <div style={{ fontSize: 10, color: '#64748B', fontWeight: 700, letterSpacing: '2px', marginBottom: 10 }}>
-                MÀN HÌNH CHIẾU PHIM (SCREEN)
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 4 }}>Chuẩn màn hình</label>
+                  <select
+                    value={roomForm.screen_type}
+                    onChange={e => setRoomForm({ ...roomForm, screen_type: e.target.value })}
+                    className="soc-input"
+                    style={{ width: '100%' }}
+                  >
+                    {SCREEN_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 4 }}>Hệ thống âm thanh</label>
+                  <select
+                    value={roomForm.sound_system}
+                    onChange={e => setRoomForm({ ...roomForm, sound_system: e.target.value })}
+                    className="soc-input"
+                    style={{ width: '100%' }}
+                  >
+                    {SOUND_SYSTEMS.map(s => <option key={s} value={s}>{s}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 4 }}>Trạng thái vận hành</label>
+                  <select
+                    value={roomForm.status}
+                    onChange={e => setRoomForm({ ...roomForm, status: e.target.value })}
+                    className="soc-input"
+                    style={{ width: '100%' }}
+                  >
+                    <option value="active">Đang hoạt động</option>
+                    <option value="maintenance">Đang bảo trì</option>
+                    <option value="closed">Tạm đóng</option>
+                  </select>
+                </div>
               </div>
 
-              {loadingSeats ? (
-                <div style={{ padding: 30, color: '#64748B' }}>Đang tải sơ đồ ghế...</div>
-              ) : (
-                <div style={{ display: 'inline-flex', flexDirection: 'column', gap: 3, alignItems: 'center' }}>
-                  {/* Hàng lối vào / lối ra */}
-                  <div style={{ display: 'flex', width: 620, justifyContent: 'space-between', padding: '0 4px 4px 4px', fontSize: 11, fontWeight: 700, color: '#475569' }}>
-                    <span style={{ display: 'flex', alignItems: 'center', gap: 5, color: 'var(--brand-blue)' }}>
-                      <span style={{ fontSize: 13 }}>↴</span> LỐI VÀO
-                    </span>
-                    <span style={{ display: 'flex', alignItems: 'center', gap: 5, color: '#64748B' }}>
-                      LỐI RA <span style={{ fontSize: 13 }}>↗</span>
-                    </span>
-                  </div>
-
-                  {inspectRoom.room_id?.includes('3') ? (
-                    <>
-                      {/* HÀNG A: 10 ghế (A10 - A1) */}
-                      <div style={{ display: 'flex', gap: 3, alignItems: 'center', width: 620, justifyContent: 'center' }}>
-                        <span style={{ width: 20, fontSize: 10.5, fontWeight: 700, color: '#64748B', textAlign: 'center' }}>A</span>
-                        <span style={{ width: 28 * 4 }} />
-                        {Array.from({ length: 10 }, (_, idx) => renderSeatBtn(`A${10 - idx}`, 28))}
-                        <span style={{ width: 28 * 4 }} />
-                        <span style={{ width: 20, fontSize: 10.5, fontWeight: 700, color: '#64748B', textAlign: 'center' }}>A</span>
-                      </div>
-
-                      {/* CÁC HÀNG B ĐẾN I: 13 ghế mỗi hàng (B13-B1 ... I13-I1) */}
-                      {['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I'].map(r => (
-                        <div key={r} style={{ display: 'flex', gap: 3, alignItems: 'center', width: 620, justifyContent: 'center' }}>
-                          <span style={{ width: 20, fontSize: 10.5, fontWeight: 700, color: '#64748B', textAlign: 'center' }}>{r}</span>
-                          <span style={{ width: 28 * 2 }} />
-                          {Array.from({ length: 13 }, (_, idx) => renderSeatBtn(`${r}${13 - idx}`, 28))}
-                          <span style={{ width: 28 * 3 }} />
-                          <span style={{ width: 20, fontSize: 10.5, fontWeight: 700, color: '#64748B', textAlign: 'center' }}>{r}</span>
-                        </div>
-                      ))}
-
-                      {/* HÀNG J: 18 ghế liền mạch J18 - J1 */}
-                      <div style={{ display: 'flex', gap: 3, alignItems: 'center', width: 620, justifyContent: 'center' }}>
-                        <span style={{ width: 20, fontSize: 10.5, fontWeight: 700, color: '#64748B', textAlign: 'center' }}>J</span>
-                        {Array.from({ length: 18 }, (_, idx) => renderSeatBtn(`J${18 - idx}`, 28))}
-                        <span style={{ width: 20, fontSize: 10.5, fontWeight: 700, color: '#64748B', textAlign: 'center' }}>J</span>
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      {/* HÀNG A: 8 ghế (A8 - A1) căn thẳng trên B10 - B3 */}
-                      <div style={{ display: 'flex', gap: 4, alignItems: 'center', width: 620 }}>
-                        <span style={{ width: 20, fontSize: 10.5, fontWeight: 700, color: '#64748B', textAlign: 'center' }}>A</span>
-                        <span style={{ width: 32 }} />
-                        <span style={{ width: 32 }} />
-                        {Array.from({ length: 8 }, (_, idx) => renderSeatBtn(`A${8 - idx}`))}
-                        <span style={{ width: 32 }} />
-                        <span style={{ width: 32 }} />
-                        <span style={{ width: 32 }} />
-                        <span style={{ width: 32 }} />
-                        <span style={{ width: 32 }} />
-                        <span style={{ width: 32 }} />
-                        <span style={{ width: 20, fontSize: 10.5, fontWeight: 700, color: '#64748B', textAlign: 'center' }}>A</span>
-                      </div>
-
-                      {/* CÁC HÀNG B ĐẾN J: 11 ghế mỗi hàng (B11-B1 ... J11-J1) */}
-                      {['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'].map(r => (
-                        <div key={r} style={{ display: 'flex', gap: 4, alignItems: 'center', width: 620 }}>
-                          <span style={{ width: 20, fontSize: 10.5, fontWeight: 700, color: '#64748B', textAlign: 'center' }}>{r}</span>
-                          <span style={{ width: 32 }} />
-                          {Array.from({ length: 11 }, (_, idx) => renderSeatBtn(`${r}${11 - idx}`))}
-                          <span style={{ width: 32 }} />
-                          <span style={{ width: 32 }} />
-                          <span style={{ width: 32 }} />
-                          <span style={{ width: 32 }} />
-                          <span style={{ width: 20, fontSize: 10.5, fontWeight: 700, color: '#64748B', textAlign: 'center' }}>{r}</span>
-                        </div>
-                      ))}
-
-                      {/* HÀNG K: K13 - K3, 2 ô trống thẳng hàng L4-L3 (BỎ LỐI ĐI), K2, K1 */}
-                      <div style={{ display: 'flex', gap: 4, alignItems: 'center', width: 620 }}>
-                        <span style={{ width: 20, fontSize: 10.5, fontWeight: 700, color: '#64748B', textAlign: 'center' }}>K</span>
-                        <span style={{ width: 32 }} />
-                        {Array.from({ length: 11 }, (_, idx) => renderSeatBtn(`K${13 - idx}`))}
-                        <span style={{ width: 32 }} />
-                        <span style={{ width: 32 }} />
-                        {renderSeatBtn('K2')}
-                        {renderSeatBtn('K1')}
-                        <span style={{ width: 20, fontSize: 10.5, fontWeight: 700, color: '#64748B', textAlign: 'center' }}>K</span>
-                      </div>
-
-                      {/* HÀNG L: 16 ghế liền mạch L16 - L1 */}
-                      <div style={{ display: 'flex', gap: 4, alignItems: 'center', width: 620 }}>
-                        <span style={{ width: 20, fontSize: 10.5, fontWeight: 700, color: '#64748B', textAlign: 'center' }}>L</span>
-                        {Array.from({ length: 16 }, (_, idx) => renderSeatBtn(`L${16 - idx}`))}
-                        <span style={{ width: 20, fontSize: 10.5, fontWeight: 700, color: '#64748B', textAlign: 'center' }}>L</span>
-                      </div>
-                    </>
-                  )}
+              {roomForm.status !== 'active' && (
+                <div style={{ background: '#FFFBEB', border: '1px solid #FDE68A', color: '#92400E', padding: '7px 10px', borderRadius: 6, fontSize: 11.5, fontWeight: 600 }}>
+                  ⚠️ Phòng ở trạng thái <strong>{roomForm.status === 'maintenance' ? 'Bảo trì' : 'Tạm đóng'}</strong> sẽ tự động bị loại khỏi bộ Tự động Xếp lịch chiếu.
                 </div>
               )}
 
+              {roomFormModal.mode === 'create' && (
+                <div style={{ background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: 8, padding: 12 }}>
+                  <div style={{ fontSize: 12, fontWeight: 800, color: '#0F172A', marginBottom: 8 }}>
+                    Khởi tạo nhanh cấu trúc sơ đồ ghế
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
+                    <div>
+                      <label style={{ display: 'block', fontSize: 11, fontWeight: 700, color: '#475569', marginBottom: 3 }}>Số hàng (A..T)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={20}
+                        value={roomForm.row_count}
+                        onChange={e => setRoomForm({ ...roomForm, row_count: Number(e.target.value) })}
+                        className="soc-input"
+                        style={{ width: '100%', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ display: 'block', fontSize: 11, fontWeight: 700, color: '#475569', marginBottom: 3 }}>Ghế mỗi hàng</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={26}
+                        value={roomForm.seats_per_row}
+                        onChange={e => setRoomForm({ ...roomForm, seats_per_row: Number(e.target.value) })}
+                        className="soc-input"
+                        style={{ width: '100%', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ display: 'block', fontSize: 11, fontWeight: 700, color: '#475569', marginBottom: 3 }}>Hàng VIP bắt đầu từ</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={21}
+                        value={roomForm.vip_from_row}
+                        onChange={e => setRoomForm({ ...roomForm, vip_from_row: Number(e.target.value) })}
+                        className="soc-input"
+                        style={{ width: '100%', boxSizing: 'border-box' }}
+                      />
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 11.5, color: '#2563EB', fontWeight: 700, marginTop: 8 }}>
+                    Dự kiến khởi tạo: {(Number(roomForm.row_count) || 0) * (Number(roomForm.seats_per_row) || 0)} ghế (sau khi tạo có thể chỉnh sửa chi tiết từng ghế/hàng trong Sơ đồ ghế).
+                  </div>
+                </div>
+              )}
 
+              <div>
+                <label style={{ display: 'block', fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 4 }}>Ghi chú kỹ thuật / Mô tả phòng</label>
+                <textarea
+                  rows={2}
+                  value={roomForm.description}
+                  onChange={e => setRoomForm({ ...roomForm, description: e.target.value })}
+                  className="soc-input"
+                  style={{ width: '100%', boxSizing: 'border-box', resize: 'vertical' }}
+                  placeholder="VD: Phòng tiêu chuẩn tầng 2, máy chiếu Sony 4K, camera góc rộng Hikvision..."
+                />
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid #E2E8F0', paddingTop: 12 }}>
+                {roomFormModal.mode === 'edit' ? (
+                  <button
+                    type="button"
+                    disabled={savingRoom}
+                    onClick={handleDeleteOrCloseRoom}
+                    style={{
+                      background: '#FEE2E2',
+                      border: '1px solid #FCA5A5',
+                      color: '#991B1B',
+                      padding: '7px 12px',
+                      borderRadius: 6,
+                      fontSize: 12,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Xóa / Tạm đóng
+                  </button>
+                ) : (
+                  <span />
+                )}
+
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    onClick={() => setRoomFormModal(null)}
+                    style={{ background: '#F1F5F9', border: '1px solid #CBD5E1', color: '#475569', padding: '7px 14px', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
+                  >
+                    Hủy
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingRoom}
+                    style={{ background: 'var(--brand-blue)', border: 'none', color: '#FFFFFF', padding: '7px 18px', borderRadius: 6, fontSize: 12.5, fontWeight: 700, cursor: 'pointer' }}
+                  >
+                    {savingRoom ? 'Đang lưu...' : roomFormModal.mode === 'create' ? 'Tạo phòng chiếu' : 'Lưu cấu hình'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL 2: SEAT MANAGEMENT STUDIO (LIVE + EDITOR) ================= */}
+      {seatModalRoom && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.5)',
+            backdropFilter: 'blur(3px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 9999,
+            padding: 16,
+          }}
+          onClick={() => setSeatModalRoom(null)}
+        >
+          <div
+            style={{
+              background: '#FFFFFF',
+              borderRadius: 12,
+              border: '1px solid #CBD5E1',
+              width: seatModalMode === 'editor' ? 1060 : 760,
+              maxWidth: '98vw',
+              maxHeight: '94vh',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+              boxShadow: '0 25px 35px -5px rgba(0, 0, 0, 0.22)',
+            }}
+            onClick={e => e.stopPropagation()}
+          >
+            {/* Header Studio */}
+            <div style={{ padding: '10px 18px', background: '#F8FAFC', borderBottom: '1px solid #CBD5E1', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+              <div>
+                <div style={{ fontWeight: 800, fontSize: 15, color: '#0F172A' }}>
+                  SƠ ĐỒ &amp; QUẢN TRỊ GHẾ: {seatModalRoom.name} ({seatSummary.total} ghế)
+                </div>
+                <div style={{ fontSize: 11.5, color: '#64748B', marginTop: 1 }}>
+                  {seatSummary.active} hoạt động • {seatSummary.vip} VIP{seatSummary.couple > 0 ? ` • ${seatSummary.couple} Đôi` : ''} • {seatSummary.maint} bảo trì
+                  {seatSummary.uncalib > 0 && (
+                    <span style={{ color: '#D97706', fontWeight: 700 }}> • {seatSummary.uncalib} ghế mới chưa có Polygon AI</span>
+                  )}
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                {/* Chuyển đổi 2 chế độ */}
+                <div style={{ display: 'inline-flex', background: '#E2E8F0', padding: 3, borderRadius: 6 }}>
+                  <button
+                    type="button"
+                    onClick={() => setSeatModalMode('live')}
+                    style={{
+                      padding: '5px 12px',
+                      borderRadius: 4,
+                      border: 'none',
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      background: seatModalMode === 'live' ? '#FFFFFF' : 'transparent',
+                      color: seatModalMode === 'live' ? '#0F172A' : '#475569',
+                    }}
+                  >
+                    Giám sát trực tiếp
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSeatModalMode('editor')}
+                    style={{
+                      padding: '5px 12px',
+                      borderRadius: 4,
+                      border: 'none',
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      background: seatModalMode === 'editor' ? '#2563EB' : 'transparent',
+                      color: seatModalMode === 'editor' ? '#FFFFFF' : '#475569',
+                    }}
+                  >
+                    Chỉnh sửa sơ đồ ghế
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setSeatCameraView(v => !v)}
+                  style={{
+                    background: seatCameraView ? '#EFF6FF' : '#FFFFFF',
+                    border: '1px solid #CBD5E1',
+                    color: seatCameraView ? '#1D4ED8' : '#334155',
+                    padding: '5px 10px',
+                    borderRadius: 6,
+                    fontSize: 11.5,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {seatCameraView ? '📷 Góc Camera' : '🎬 Góc Khán giả'}
+                </button>
+
+                <button onClick={() => setSeatModalRoom(null)} style={{ background: 'transparent', border: 'none', fontSize: 18, color: '#64748B', cursor: 'pointer', fontWeight: 700 }}>✕</button>
+              </div>
             </div>
 
-            {/* Footer Modal */}
-            <div style={{ padding: '10px 18px', background: '#F8FAFC', borderTop: '1px solid #CBD5E1', display: 'flex', justifyContent: 'flex-end', alignItems: 'center' }}>
+            {/* Body Studio */}
+            <div style={{ flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' }}>
+              {/* TRÁI: Vùng hiển thị sơ đồ ghế động */}
+              <div style={{ flex: 1, overflow: 'auto', padding: '12px 16px', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                {/* Thanh phụ theo từng chế độ */}
+                {seatModalMode === 'live' ? (
+                  <div style={{ width: '100%', maxWidth: 680, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 10, background: '#F8FAFC', padding: '7px 12px', borderRadius: 8, border: '1px solid #E2E8F0' }}>
+                    <span style={{ fontSize: 11.5, fontWeight: 700, color: '#334155', whiteSpace: 'nowrap' }}>Suất chiếu xem vé:</span>
+                    <select
+                      value={seatSelectedShowId}
+                      onChange={e => handleSelectStudioShow(e.target.value)}
+                      className="soc-input"
+                      style={{ flex: 1, fontSize: 12, padding: '4px 8px' }}
+                    >
+                      <option value="">-- Chỉ xem tình trạng ghế vật lý --</option>
+                      {seatModalShows.map(s => (
+                        <option key={s.show_id} value={s.show_id}>
+                          {s.date} {s.start_time} - {s.movie_name} ({s.sold_tickets_count || 0} vé)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : (
+                  <div style={{ width: '100%', maxWidth: 680, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 10, background: '#EFF6FF', padding: '7px 12px', borderRadius: 8, border: '1px solid #BFDBFE', fontSize: 11.5, color: '#1E3A8A' }}>
+                    <span>
+                      <strong>Mẹo:</strong> Bấm từng ghế hoặc bấm chữ cái <strong>Tên hàng (A, B, C...)</strong> để chọn nhanh cả hàng. Mọi thay đổi được lưu trực tiếp vào SQLite.
+                    </span>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap', cursor: 'pointer', fontWeight: 700 }}>
+                      <input type="checkbox" checked={showDisabledSeats} onChange={e => setShowDisabledSeats(e.target.checked)} />
+                      Hiện ghế đã ẩn
+                    </label>
+                  </div>
+                )}
+
+                {/* Chú thích màu sắc */}
+                <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 12, marginBottom: 10, fontSize: 11, fontWeight: 600, color: '#334155' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><span style={{ width: 11, height: 11, background: '#1E293B', borderRadius: 2 }} /> Thường</span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><span style={{ width: 11, height: 11, background: '#312E81', border: '1.5px solid #F59E0B', borderRadius: 2 }} /> VIP</span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><span style={{ width: 11, height: 11, background: '#701A75', border: '1.5px solid #E879F9', borderRadius: 2 }} /> Ghế đôi</span>
+                  {seatModalMode === 'live' && (
+                    <>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><span style={{ width: 11, height: 11, background: '#2563EB', borderRadius: 2 }} /> Đã soát vé ({seatSummary.occ})</span>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><span style={{ width: 11, height: 11, background: '#EF4444', borderRadius: 2 }} /> Cảnh báo AI ({seatSummary.warn})</span>
+                    </>
+                  )}
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><span style={{ width: 11, height: 11, background: '#F59E0B', borderRadius: 2 }} /> Bảo trì ({seatSummary.maint})</span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><span style={{ width: 7, height: 7, background: '#FB923C', borderRadius: '50%' }} /> Chưa có Polygon AI</span>
+                </div>
+
+                {/* Màn hình chiếu (đảo xuống dưới nếu đang bật Góc Camera) */}
+                {!seatCameraView && (
+                  <div style={{ width: '64%', textAlign: 'center', marginBottom: 10 }}>
+                    <div style={{ height: 4, background: 'var(--brand-blue)', borderRadius: 2, marginBottom: 4 }} />
+                    <div style={{ fontSize: 10, color: '#64748B', fontWeight: 700, letterSpacing: '2px' }}>MÀN HÌNH CHIẾU PHIM (SCREEN)</div>
+                  </div>
+                )}
+
+                {loadingSeats ? (
+                  <div style={{ padding: 40, color: '#64748B' }}>Đang tải cấu trúc sơ đồ ghế từ máy chủ...</div>
+                ) : seatMatrix.rows.length === 0 ? (
+                  <div style={{ padding: 40, color: '#64748B' }}>Phòng này chưa có ghế nào. Hãy dùng mục "Thêm hàng ghế mới" ở bảng bên phải.</div>
+                ) : (
+                  <div style={{ display: 'inline-flex', flexDirection: 'column', gap: 4, alignItems: 'center' }}>
+                    {seatMatrix.rows.map(({ rowLabel, colsMap }) => {
+                      const colIndices = Array.from({ length: seatMatrix.maxCols }, (_, i) =>
+                        seatCameraView ? seatMatrix.maxCols - 1 - i : i
+                      );
+                      const tileW = seatMatrix.maxCols > 16 ? 29 : 34;
+                      return (
+                        <div key={rowLabel} style={{ display: 'flex', gap: 3, alignItems: 'center' }}>
+                          <button
+                            type="button"
+                            onClick={() => seatModalMode === 'editor' && toggleRowSelection(rowLabel)}
+                            title={seatModalMode === 'editor' ? `Bấm để chọn / bỏ chọn cả hàng ${rowLabel}` : `Hàng ${rowLabel}`}
+                            style={{
+                              width: 24,
+                              height: 24,
+                              borderRadius: 4,
+                              border: seatModalMode === 'editor' ? '1px solid #CBD5E1' : 'none',
+                              background: seatModalMode === 'editor' ? '#F1F5F9' : 'transparent',
+                              color: '#334155',
+                              fontSize: 11,
+                              fontWeight: 800,
+                              cursor: seatModalMode === 'editor' ? 'pointer' : 'default',
+                              padding: 0,
+                            }}
+                          >
+                            {rowLabel}
+                          </button>
+                          {colIndices.map((ci) => {
+                            const s = colsMap[ci];
+                            if (!s) {
+                              return <span key={`gap-${rowLabel}-${ci}`} style={{ width: tileW, height: 26, display: 'inline-block' }} />;
+                            }
+                            return renderSeatTile(s);
+                          })}
+                          <span style={{ width: 22, fontSize: 10.5, fontWeight: 700, color: '#94A3B8', textAlign: 'center' }}>{rowLabel}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {seatCameraView && (
+                  <div style={{ width: '64%', textAlign: 'center', marginTop: 12 }}>
+                    <div style={{ fontSize: 10, color: '#64748B', fontWeight: 700, letterSpacing: '2px', marginBottom: 4 }}>MÀN HÌNH CHIẾU PHIM (GÓC CAMERA CCTV)</div>
+                    <div style={{ height: 4, background: 'var(--brand-blue)', borderRadius: 2 }} />
+                  </div>
+                )}
+              </div>
+
+              {/* PHẢI: BẢNG CÔNG CỤ BIÊN TẬP GHẾ (CHỈ HIỆN Ở CHẾ ĐỘ EDITOR) */}
+              {seatModalMode === 'editor' && (
+                <div
+                  style={{
+                    width: 300,
+                    flexShrink: 0,
+                    borderLeft: '1px solid #CBD5E1',
+                    background: '#F8FAFC',
+                    padding: 14,
+                    overflowY: 'auto',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 14,
+                  }}
+                >
+                  {/* Khối 1: Ghế đang chọn */}
+                  <div style={{ background: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: 8, padding: 11 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                      <strong style={{ fontSize: 12.5, color: '#0F172A' }}>
+                        Đang chọn: <span style={{ color: '#2563EB' }}>{selectedSeats.size} ghế</span>
+                      </strong>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedSeats(new Set((seatData?.seat_details || []).map(s => s.seat_id)))}
+                          style={{ fontSize: 10.5, background: '#F1F5F9', border: '1px solid #CBD5E1', borderRadius: 4, padding: '2px 6px', cursor: 'pointer', fontWeight: 600 }}
+                        >
+                          Tất cả
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedSeats(new Set())}
+                          style={{ fontSize: 10.5, background: '#F1F5F9', border: '1px solid #CBD5E1', borderRadius: 4, padding: '2px 6px', cursor: 'pointer', fontWeight: 600 }}
+                        >
+                          Bỏ chọn
+                        </button>
+                      </div>
+                    </div>
+
+                    <div style={{ fontSize: 11, fontWeight: 700, color: '#475569', marginBottom: 4 }}>Đổi hạng ghế:</div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 5, marginBottom: 10 }}>
+                      <button
+                        type="button"
+                        disabled={savingSeats || selectedSeats.size === 0}
+                        onClick={() => handleBatchUpdateSeats({ seat_tier: 'STANDARD' })}
+                        style={{ padding: '6px 4px', borderRadius: 5, border: '1px solid #CBD5E1', background: '#1E293B', color: '#FFFFFF', fontSize: 11, fontWeight: 700, cursor: 'pointer', opacity: selectedSeats.size ? 1 : 0.45 }}
+                      >
+                        Thường
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingSeats || selectedSeats.size === 0}
+                        onClick={() => handleBatchUpdateSeats({ seat_tier: 'VIP' })}
+                        style={{ padding: '6px 4px', borderRadius: 5, border: '1.5px solid #F59E0B', background: '#312E81', color: '#FDE68A', fontSize: 11, fontWeight: 700, cursor: 'pointer', opacity: selectedSeats.size ? 1 : 0.45 }}
+                      >
+                        VIP
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingSeats || selectedSeats.size === 0}
+                        onClick={() => handleBatchUpdateSeats({ seat_tier: 'COUPLE' })}
+                        style={{ padding: '6px 4px', borderRadius: 5, border: '1.5px solid #E879F9', background: '#701A75', color: '#FFFFFF', fontSize: 11, fontWeight: 700, cursor: 'pointer', opacity: selectedSeats.size ? 1 : 0.45 }}
+                      >
+                        Ghế đôi
+                      </button>
+                    </div>
+
+                    <div style={{ fontSize: 11, fontWeight: 700, color: '#475569', marginBottom: 4 }}>Đổi trạng thái vật lý:</div>
+                    <input
+                      type="text"
+                      value={maintenanceNote}
+                      onChange={e => setMaintenanceNote(e.target.value)}
+                      placeholder="Ghi chú (VD: Lỏng tay vịn, rách đệm...)"
+                      className="soc-input"
+                      style={{ width: '100%', boxSizing: 'border-box', fontSize: 11.5, padding: '5px 8px', marginBottom: 6 }}
+                    />
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 5, marginBottom: 10 }}>
+                      <button
+                        type="button"
+                        disabled={savingSeats || selectedSeats.size === 0}
+                        onClick={() => handleBatchUpdateSeats({ status: 'active', note: '' })}
+                        style={{ padding: '6px 4px', borderRadius: 5, border: '1px solid #86EFAC', background: '#DCFCE7', color: '#166534', fontSize: 10.5, fontWeight: 700, cursor: 'pointer', opacity: selectedSeats.size ? 1 : 0.45 }}
+                      >
+                        Hoạt động
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingSeats || selectedSeats.size === 0}
+                        onClick={() => handleBatchUpdateSeats({ status: 'maintenance', note: maintenanceNote || 'Đang bảo trì ghế' })}
+                        style={{ padding: '6px 4px', borderRadius: 5, border: '1px solid #FCD34D', background: '#FEF3C7', color: '#92400E', fontSize: 10.5, fontWeight: 700, cursor: 'pointer', opacity: selectedSeats.size ? 1 : 0.45 }}
+                      >
+                        Bảo trì
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingSeats || selectedSeats.size === 0}
+                        onClick={() => handleBatchUpdateSeats({ status: 'disabled', note: maintenanceNote || 'Ẩn tạo lối đi' })}
+                        style={{ padding: '6px 4px', borderRadius: 5, border: '1px solid #CBD5E1', background: '#F1F5F9', color: '#475569', fontSize: 10.5, fontWeight: 700, cursor: 'pointer', opacity: selectedSeats.size ? 1 : 0.45 }}
+                      >
+                        Ẩn/Lối đi
+                      </button>
+                    </div>
+
+                    <div style={{ display: 'flex', gap: 5, marginBottom: 8 }}>
+                      <button
+                        type="button"
+                        disabled={savingSeats || selectedSeats.size === 0}
+                        onClick={() => handleBatchUpdateSeats({ col_delta: -1 })}
+                        style={{ flex: 1, padding: '5px', borderRadius: 5, border: '1px solid #CBD5E1', background: '#FFFFFF', color: '#334155', fontSize: 11, fontWeight: 700, cursor: 'pointer', opacity: selectedSeats.size ? 1 : 0.45 }}
+                      >
+                        ← Dịch cột trái
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingSeats || selectedSeats.size === 0}
+                        onClick={() => handleBatchUpdateSeats({ col_delta: 1 })}
+                        style={{ flex: 1, padding: '5px', borderRadius: 5, border: '1px solid #CBD5E1', background: '#FFFFFF', color: '#334155', fontSize: 11, fontWeight: 700, cursor: 'pointer', opacity: selectedSeats.size ? 1 : 0.45 }}
+                      >
+                        Dịch cột phải →
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={savingSeats || selectedSeats.size === 0}
+                      onClick={handleDeleteSelectedSeats}
+                      style={{
+                        width: '100%',
+                        padding: '6px',
+                        borderRadius: 5,
+                        border: '1px solid #FCA5A5',
+                        background: '#FEE2E2',
+                        color: '#991B1B',
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        opacity: selectedSeats.size ? 1 : 0.45,
+                      }}
+                    >
+                      Xóa {selectedSeats.size > 0 ? `${selectedSeats.size} ghế đang chọn` : 'ghế đang chọn'}
+                    </button>
+                  </div>
+
+                  {/* Khối 2: Thêm ghế vào hàng */}
+                  <form onSubmit={handleAddSingleSeat} style={{ background: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: 8, padding: 11 }}>
+                    <div style={{ fontSize: 12, fontWeight: 800, color: '#0F172A', marginBottom: 7 }}>+ Thêm ghế vào hàng</div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, marginBottom: 6 }}>
+                      <div>
+                        <label style={{ fontSize: 10.5, fontWeight: 700, color: '#64748B', display: 'block' }}>Hàng</label>
+                        <input
+                          type="text"
+                          maxLength={2}
+                          value={addSeatForm.row_label}
+                          onChange={e => setAddSeatForm({ ...addSeatForm, row_label: e.target.value.toUpperCase().replace(/[^A-Z]/g, '') })}
+                          className="soc-input"
+                          style={{ width: '100%', boxSizing: 'border-box', padding: '4px 7px', fontSize: 12 }}
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label style={{ fontSize: 10.5, fontWeight: 700, color: '#64748B', display: 'block' }}>Số ghế (trống=tự tăng)</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={99}
+                          value={addSeatForm.seat_number}
+                          onChange={e => setAddSeatForm({ ...addSeatForm, seat_number: e.target.value })}
+                          className="soc-input"
+                          style={{ width: '100%', boxSizing: 'border-box', padding: '4px 7px', fontSize: 12 }}
+                          placeholder="Auto"
+                        />
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <select
+                        value={addSeatForm.seat_tier}
+                        onChange={e => setAddSeatForm({ ...addSeatForm, seat_tier: e.target.value })}
+                        className="soc-input"
+                        style={{ flex: 1, fontSize: 11.5, padding: '4px 6px' }}
+                      >
+                        <option value="STANDARD">Thường</option>
+                        <option value="VIP">VIP</option>
+                        <option value="COUPLE">Ghế đôi</option>
+                      </select>
+                      <button
+                        type="submit"
+                        disabled={savingSeats}
+                        style={{ background: 'var(--brand-blue)', border: 'none', color: '#FFFFFF', borderRadius: 5, padding: '5px 12px', fontSize: 11.5, fontWeight: 700, cursor: 'pointer' }}
+                      >
+                        Thêm ghế
+                      </button>
+                    </div>
+                  </form>
+
+                  {/* Khối 3: Thêm hàng ghế mới */}
+                  <form onSubmit={handleAddNewRow} style={{ background: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: 8, padding: 11 }}>
+                    <div style={{ fontSize: 12, fontWeight: 800, color: '#0F172A', marginBottom: 7 }}>+ Thêm hàng ghế mới</div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, marginBottom: 6 }}>
+                      <div>
+                        <label style={{ fontSize: 10.5, fontWeight: 700, color: '#64748B', display: 'block' }}>Tên hàng (VD: M)</label>
+                        <input
+                          type="text"
+                          maxLength={2}
+                          value={addRowForm.row_label}
+                          onChange={e => setAddRowForm({ ...addRowForm, row_label: e.target.value.toUpperCase().replace(/[^A-Z]/g, '') })}
+                          className="soc-input"
+                          style={{ width: '100%', boxSizing: 'border-box', padding: '4px 7px', fontSize: 12 }}
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label style={{ fontSize: 10.5, fontWeight: 700, color: '#64748B', display: 'block' }}>Số lượng ghế</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={26}
+                          value={addRowForm.count}
+                          onChange={e => setAddRowForm({ ...addRowForm, count: Number(e.target.value) })}
+                          className="soc-input"
+                          style={{ width: '100%', boxSizing: 'border-box', padding: '4px 7px', fontSize: 12 }}
+                          required
+                        />
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <select
+                        value={addRowForm.seat_tier}
+                        onChange={e => setAddRowForm({ ...addRowForm, seat_tier: e.target.value })}
+                        className="soc-input"
+                        style={{ flex: 1, fontSize: 11.5, padding: '4px 6px' }}
+                      >
+                        <option value="STANDARD">Thường</option>
+                        <option value="VIP">VIP</option>
+                        <option value="COUPLE">Ghế đôi</option>
+                      </select>
+                      <button
+                        type="submit"
+                        disabled={savingSeats}
+                        style={{ background: '#0F766E', border: 'none', color: '#FFFFFF', borderRadius: 5, padding: '5px 12px', fontSize: 11.5, fontWeight: 700, cursor: 'pointer' }}
+                      >
+                        Thêm hàng
+                      </button>
+                    </div>
+                  </form>
+
+                  {/* Khối 4: Đồng bộ hiệu chuẩn AI */}
+                  <div style={{ background: '#FFF7ED', border: '1px solid #FDBA74', borderRadius: 8, padding: 10, fontSize: 11.5, color: '#9A3412' }}>
+                    <div style={{ fontWeight: 800, marginBottom: 4 }}>Đồng bộ tọa độ AI Camera</div>
+                    <div style={{ lineHeight: 1.4, marginBottom: 8 }}>
+                      {seatSummary.uncalib > 0
+                        ? `Có ${seatSummary.uncalib} ghế mới thêm chưa có vùng đa giác Polygon trên ảnh CCTV.`
+                        : 'Toàn bộ ghế đang hoạt động đã được gán tọa độ Polygon AI.'}
+                    </div>
+                    <a
+                      href={`${API_BASE}/calibrator-124`}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{
+                        display: 'block',
+                        textAlign: 'center',
+                        background: '#EA580C',
+                        color: '#FFFFFF',
+                        padding: '6px 10px',
+                        borderRadius: 5,
+                        fontWeight: 700,
+                        textDecoration: 'none',
+                        fontSize: 11.5,
+                      }}
+                    >
+                      Mở trình hiệu chuẩn Polygon AI ↗
+                    </a>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Footer Studio */}
+            <div style={{ padding: '9px 18px', background: '#F8FAFC', borderTop: '1px solid #CBD5E1', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ fontSize: 11.5, color: '#64748B' }}>
+                Hạng ghế VIP / Ghế đôi cập nhật tại đây sẽ tự động đồng bộ vào quy tắc đối soát VIP Seat Hopping của AI.
+              </span>
               <button
-                onClick={() => setInspectRoom(null)}
+                onClick={() => setSeatModalRoom(null)}
                 style={{ background: 'var(--brand-blue)', color: '#FFFFFF', border: 'none', padding: '6px 18px', borderRadius: 6, fontWeight: 700, fontSize: 12.5, cursor: 'pointer' }}
               >
-                Đóng
+                Hoàn tất
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* 5. MODAL XEM ẢNH GÓC NHÌN CAMERA HIỆU CHUẨN */}
+      {/* ================= MODAL 3: ẢNH HIỆU CHUẨN CAMERA + UPLOAD ================= */}
       {calibrationModal && (
         <div
           style={{
             position: 'fixed',
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
+            inset: 0,
             background: 'rgba(15, 23, 42, 0.45)',
             backdropFilter: 'blur(3px)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
             zIndex: 9999,
-            padding: 20
+            padding: 20,
           }}
           onClick={() => setCalibrationModal(null)}
         >
@@ -821,7 +1654,7 @@ export default function Rooms() {
               background: '#FFFFFF',
               borderRadius: 12,
               border: '1px solid #CBD5E1',
-              width: 720,
+              width: 740,
               maxWidth: '100%',
               overflow: 'hidden',
               boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.15)',
@@ -834,56 +1667,62 @@ export default function Rooms() {
                   ẢNH HIỆU CHUẨN CAMERA: {calibrationModal.name}
                 </div>
                 <div style={{ fontSize: 11.5, color: '#64748B', marginTop: 2 }}>
-                  Ảnh mẫu góc nhìn camera dùng để định vị tọa độ ghế của phòng
+                  Góc nhìn camera CCTV dùng để gán khung tọa độ đa giác ghế (Polygon ROI)
                 </div>
               </div>
-              <button
-                onClick={() => setCalibrationModal(null)}
-                style={{ background: 'transparent', border: 'none', color: '#64748B', fontSize: 18, cursor: 'pointer', fontWeight: 700 }}
-              >
-                ✕
-              </button>
+              <button onClick={() => setCalibrationModal(null)} style={{ background: 'transparent', border: 'none', color: '#64748B', fontSize: 18, cursor: 'pointer', fontWeight: 700 }}>✕</button>
             </div>
 
-            <div style={{ padding: 16, textAlign: 'center' }}>
-              <div style={{
-                height: 380,
-                background: '#0F172A',
-                borderRadius: 8,
-                overflow: 'hidden',
-                position: 'relative',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                border: '1px solid #CBD5E1'
-              }}>
+            <div style={{ padding: 16 }}>
+              <div style={{ height: 370, background: '#0F172A', borderRadius: 8, overflow: 'hidden', display: 'flex', alignItems: 'center', justifyContent: 'center', border: '1px solid #CBD5E1' }}>
                 <img
-                  src={`${API_BASE}/api/v1/calibration_image/${calibrationModal.roomId}`}
+                  key={calibImgBust}
+                  src={`${API_BASE}/api/v1/calibration_image/${calibrationModal.roomId}?t=${calibImgBust}`}
                   alt="Camera view"
                   style={{ width: '100%', height: '100%', objectFit: 'contain' }}
                   onError={e => {
                     e.currentTarget.style.display = 'none';
-                    e.currentTarget.parentElement.innerHTML = `
-                      <div style="color: #94A3B8; font-size: 13px; padding: 20px;">
-                        <div style="font-weight: 700; color: #FFFFFF; font-size: 14px;">Chưa có ảnh hiệu chuẩn</div>
-                        <div style="margin-top: 6px;">Không tìm thấy tệp ảnh hiệu chuẩn của ${calibrationModal.name} trên máy chủ.</div>
-                      </div>
-                    `;
                   }}
                 />
               </div>
 
-              <div style={{ marginTop: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, color: '#475569' }}>
-                <span>Phòng chiếu: <strong style={{ color: '#0F172A' }}>{calibrationModal.name}</strong></span>
-                <span>Mã phòng: <strong style={{ color: '#0F172A' }}>{calibrationModal.roomId}</strong></span>
+              {/* Khu vực tải ảnh mới & mở công cụ vẽ Polygon */}
+              <div style={{ marginTop: 12, padding: 12, background: '#F8FAFC', borderRadius: 8, border: '1px solid #E2E8F0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <label style={{ background: '#EFF6FF', border: '1px solid #BFDBFE', color: '#1D4ED8', padding: '6px 12px', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>
+                    📁 Chọn ảnh hiệu chuẩn mới
+                    <input
+                      type="file"
+                      accept="image/*"
+                      style={{ display: 'none' }}
+                      onChange={e => setCalibUploadFile(e.target.files?.[0] || null)}
+                    />
+                  </label>
+                  {calibUploadFile && (
+                    <button
+                      type="button"
+                      disabled={calibUploading}
+                      onClick={handleUploadCalibImage}
+                      style={{ background: '#16A34A', color: '#FFFFFF', border: 'none', padding: '6px 12px', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
+                    >
+                      {calibUploading ? 'Đang tải lên...' : `Lưu ảnh (${calibUploadFile.name.slice(0, 18)})`}
+                    </button>
+                  )}
+                </div>
+
+                <a
+                  href={`${API_BASE}/calibrator-124`}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ background: '#FFFFFF', border: '1px solid #CBD5E1', color: '#0F172A', padding: '6px 12px', borderRadius: 6, fontSize: 12, fontWeight: 700, textDecoration: 'none' }}
+                >
+                  Mở công cụ vẽ tọa độ ghế AI ↗
+                </a>
               </div>
             </div>
 
-            <div style={{ padding: '12px 20px', background: '#F8FAFC', borderTop: '1px solid #CBD5E1', display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-              <button
-                onClick={() => setCalibrationModal(null)}
-                style={{ background: 'var(--brand-blue)', color: '#FFFFFF', border: 'none', padding: '7px 18px', borderRadius: 6, fontWeight: 700, fontSize: 12.5, cursor: 'pointer' }}
-              >
+            <div style={{ padding: '10px 20px', background: '#F8FAFC', borderTop: '1px solid #CBD5E1', display: 'flex', justifyContent: 'flex-end' }}>
+              <button onClick={() => setCalibrationModal(null)} style={{ background: 'var(--brand-blue)', color: '#FFFFFF', border: 'none', padding: '7px 18px', borderRadius: 6, fontWeight: 700, fontSize: 12.5, cursor: 'pointer' }}>
                 Đóng
               </button>
             </div>
@@ -891,22 +1730,19 @@ export default function Rooms() {
         </div>
       )}
 
-      {/* 5. MODAL CHẠY PHÂN TÍCH CAMERA AI THẬT */}
+      {/* ================= MODAL 4: ĐỐI SOÁT CAMERA AI THẬT ================= */}
       {aiRunModal && (
         <div
           style={{
             position: 'fixed',
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
+            inset: 0,
             background: 'rgba(15, 23, 42, 0.5)',
             backdropFilter: 'blur(3px)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
             zIndex: 9999,
-            padding: 20
+            padding: 20,
           }}
           onClick={() => setAiRunModal(null)}
         >
@@ -925,45 +1761,22 @@ export default function Rooms() {
             }}
             onClick={e => e.stopPropagation()}
           >
-            {/* Header Modal */}
             <div style={{ padding: '12px 20px', background: '#F8FAFC', borderBottom: '1px solid #CBD5E1', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div>
-                <div style={{ fontWeight: 800, fontSize: 15, color: '#0F172A' }}>
-                  ĐỐI SOÁT CAMERA AI: {aiRunModal.name}
-                </div>
-                <div style={{ fontSize: 11.5, color: '#64748B', marginTop: 2 }}>
-                  So khớp vị trí người ngồi từ camera với danh sách vé đã quét
-                </div>
+                <div style={{ fontWeight: 800, fontSize: 15, color: '#0F172A' }}>ĐỐI SOÁT CAMERA AI: {aiRunModal.name}</div>
+                <div style={{ fontSize: 11.5, color: '#64748B', marginTop: 2 }}>So khớp vị trí người ngồi từ camera với danh sách vé đã quét</div>
               </div>
-              <button
-                onClick={() => setAiRunModal(null)}
-                style={{ background: 'transparent', border: 'none', color: '#64748B', fontSize: 18, cursor: 'pointer', fontWeight: 700 }}
-              >
-                ✕
-              </button>
+              <button onClick={() => setAiRunModal(null)} style={{ background: 'transparent', border: 'none', color: '#64748B', fontSize: 18, cursor: 'pointer', fontWeight: 700 }}>✕</button>
             </div>
 
-            {/* Thân Modal */}
             <div style={{ padding: '16px 20px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
-              {/* Chọn Suất Chiếu */}
               <div>
-                <label style={{ display: 'block', fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 6 }}>
-                  1. CHỌN SUẤT CHIẾU ĐỐI SOÁT
-                </label>
+                <label style={{ display: 'block', fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 6 }}>1. CHỌN SUẤT CHIẾU ĐỐI SOÁT</label>
                 <select
                   value={aiSelectedShowId}
                   onChange={e => setAiSelectedShowId(e.target.value)}
-                  style={{
-                    width: '100%',
-                    padding: '8px 12px',
-                    borderRadius: 6,
-                    border: '1px solid #CBD5E1',
-                    background: '#FFFFFF',
-                    fontSize: 13,
-                    fontWeight: 600,
-                    color: '#0F172A',
-                    outline: 'none'
-                  }}
+                  className="soc-input"
+                  style={{ width: '100%', boxSizing: 'border-box', fontSize: 13, fontWeight: 600 }}
                 >
                   {aiModalShows.length === 0 ? (
                     <option value="">Không có suất chiếu hôm nay</option>
@@ -977,30 +1790,14 @@ export default function Rooms() {
                 </select>
               </div>
 
-              {/* Kích hoạt đối soát theo mốc T-5 / T-3 */}
               <div style={{ background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: 8, padding: '12px 14px' }}>
-                <div style={{ fontSize: 12, fontWeight: 700, color: '#0F172A', marginBottom: 4 }}>
-                  2A. QUÉT THEO MỐC LỊCH CHIẾU
-                </div>
-                <div style={{ fontSize: 11.5, color: '#64748B', marginBottom: 8 }}>
-                  Kích hoạt trích xuất camera và đối soát theo mốc trước giờ chiếu:
-                </div>
+                <div style={{ fontSize: 12, fontWeight: 700, color: '#0F172A', marginBottom: 6 }}>2A. QUÉT THEO MỐC LỊCH CHIẾU</div>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button
                     type="button"
                     disabled={aiAnalyzing || !aiSelectedShowId}
                     onClick={() => handleTriggerTimeWarp(aiRunModal.roomId, aiSelectedShowId, -5)}
-                    style={{
-                      flex: 1,
-                      padding: '8px 10px',
-                      background: '#FFFFFF',
-                      border: '1px solid #CBD5E1',
-                      color: '#0F172A',
-                      borderRadius: 6,
-                      fontSize: 12,
-                      fontWeight: 700,
-                      cursor: aiAnalyzing || !aiSelectedShowId ? 'not-allowed' : 'pointer',
-                    }}
+                    style={{ flex: 1, padding: '8px 10px', background: '#FFFFFF', border: '1px solid #CBD5E1', color: '#0F172A', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
                   >
                     Mốc T-5 phút
                   </button>
@@ -1008,45 +1805,17 @@ export default function Rooms() {
                     type="button"
                     disabled={aiAnalyzing || !aiSelectedShowId}
                     onClick={() => handleTriggerTimeWarp(aiRunModal.roomId, aiSelectedShowId, -3)}
-                    style={{
-                      flex: 1,
-                      padding: '8px 10px',
-                      background: '#16A34A',
-                      border: '1px solid #15803D',
-                      color: '#FFFFFF',
-                      borderRadius: 6,
-                      fontSize: 12,
-                      fontWeight: 700,
-                      cursor: aiAnalyzing || !aiSelectedShowId ? 'not-allowed' : 'pointer',
-                    }}
+                    style={{ flex: 1, padding: '8px 10px', background: '#16A34A', border: '1px solid #15803D', color: '#FFFFFF', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
                   >
                     Mốc T-3 phút
                   </button>
                 </div>
               </div>
 
-              {/* Nạp ảnh CCTV snapshot (Chế độ 3: Manual Override) */}
               <div>
-                <label style={{ display: 'block', fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 6 }}>
-                  2B. HOẶC TẢI LÊN ẢNH CHỤP CAMERA THỦ CÔNG
-                </label>
+                <label style={{ display: 'block', fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 6 }}>2B. HOẶC TẢI LÊN ẢNH CHỤP CAMERA THỦ CÔNG</label>
                 <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-                  <label
-                    style={{
-                      background: '#EFF6FF',
-                      border: '1px solid #BFDBFE',
-                      color: '#2563EB',
-                      padding: '8px 16px',
-                      borderRadius: 6,
-                      fontSize: 12.5,
-                      fontWeight: 700,
-                      cursor: 'pointer',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      whiteSpace: 'nowrap'
-                    }}
-                  >
+                  <label style={{ background: '#EFF6FF', border: '1px solid #BFDBFE', color: '#2563EB', padding: '8px 16px', borderRadius: 6, fontSize: 12.5, fontWeight: 700, cursor: 'pointer', whiteSpace: 'nowrap' }}>
                     📁 Chọn ảnh từ máy...
                     <input
                       type="file"
@@ -1063,27 +1832,23 @@ export default function Rooms() {
                       }}
                     />
                   </label>
-                  <span style={{ fontSize: 12, color: aiImageFile ? '#0F172A' : '#94A3B8', fontWeight: aiImageFile ? 600 : 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {aiImageFile ? aiImageFile.name : 'Chưa chọn tệp ảnh (VD: CCTV_ROOM4_TEST_FRAME.jpg)'}
+                  <span style={{ fontSize: 12, color: aiImageFile ? '#0F172A' : '#94A3B8', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {aiImageFile ? aiImageFile.name : 'Chưa chọn tệp ảnh'}
                   </span>
                 </div>
-
-                {/* Preview ảnh nhỏ */}
                 {aiImagePreview && (
-                  <div style={{ marginTop: 10, height: 160, background: '#0F172A', borderRadius: 6, overflow: 'hidden', display: 'flex', alignItems: 'center', justifyContent: 'center', border: '1px solid #CBD5E1' }}>
+                  <div style={{ marginTop: 10, height: 150, background: '#0F172A', borderRadius: 6, overflow: 'hidden', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
                     <img src={aiImagePreview} alt="Preview" style={{ maxHeight: '100%', maxWidth: '100%', objectFit: 'contain' }} />
                   </div>
                 )}
               </div>
 
-              {/* Thông báo lỗi nếu có */}
               {aiError && (
                 <div style={{ padding: '8px 12px', background: '#FEF2F2', border: '1px solid #FECACA', borderRadius: 6, color: '#DC2626', fontSize: 12, fontWeight: 600 }}>
                   ⚠️ {aiError}
                 </div>
               )}
 
-              {/* Nút thực hiện chạy AI */}
               <button
                 onClick={handleExecuteAi}
                 disabled={aiAnalyzing || !aiImageFile}
@@ -1097,113 +1862,49 @@ export default function Rooms() {
                   fontSize: 13,
                   fontWeight: 800,
                   cursor: aiAnalyzing || !aiImageFile ? 'not-allowed' : 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 8,
-                  boxShadow: '0 2px 4px rgba(37, 99, 235, 0.2)'
                 }}
               >
                 {aiAnalyzing ? 'Đang phân tích hình ảnh...' : 'Bắt đầu phân tích AI'}
               </button>
 
-              {/* KẾT QUẢ PHÂN TÍCH */}
               {aiAnalysisResult && (
                 <div style={{ background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: 8, padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  <div style={{ fontSize: 13, fontWeight: 800, color: '#0F172A', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-                    <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <span>KẾT QUẢ ĐỐI SOÁT AI:</span>
-                      <span style={{
-                        fontSize: 11,
-                        padding: '2px 8px',
-                        borderRadius: 999,
-                        background: aiAnalysisResult.summary?.trigger_source?.startsWith('AUTO_') ? '#DCFCE7' : '#DBEAFE',
-                        color: aiAnalysisResult.summary?.trigger_source?.startsWith('AUTO_') ? '#15803D' : '#1D4ED8',
-                        fontWeight: 700,
-                      }}>
-                        {aiAnalysisResult.summary?.trigger_source || 'MANUAL'}
-                      </span>
-                    </span>
+                  <div style={{ fontSize: 13, fontWeight: 800, color: '#0F172A', display: 'flex', justifyContent: 'space-between' }}>
+                    <span>KẾT QUẢ ĐỐI SOÁT AI ({aiAnalysisResult.summary?.trigger_source || 'MANUAL'})</span>
                     <span style={{ color: '#2563EB' }}>Phát hiện {aiAnalysisResult.summary?.total_detected_people || 0} người</span>
                   </div>
-                  {aiAnalysisResult.scheduler_simulation?.simulated_clock && (
-                    <div style={{ fontSize: 11.5, color: '#15803D', fontWeight: 600 }}>
-                      ⏱️ Đồng hồ mô phỏng: {aiAnalysisResult.scheduler_simulation.simulated_clock} • Nguồn ảnh: {aiAnalysisResult.scheduler_simulation.snapshot_file}
-                    </div>
-                  )}
-                  {aiAnalysisResult.summary?.auto_resolved_alerts > 0 && (
-                    <div style={{ fontSize: 11.5, color: '#0F766E', background: '#F0FDFA', border: '1px solid #99F6E4', padding: '6px 10px', borderRadius: 6, fontWeight: 600 }}>
-                      🔄 Đã tự động gỡ {aiAnalysisResult.summary.auto_resolved_alerts} cảnh báo cũ của lần chụp trước (khách đã vào ngồi đúng ghế).
-                    </div>
-                  )}
-
-                  {(aiAnalysisResult.summary?.no_tickets_warning === true || !aiAnalysisResult.summary?.tap_A_from_app?.length) && (
-                    <div style={{ fontSize: 11.5, color: '#9A3412', background: '#FFF7ED', border: '1px solid #FDBA74', padding: '8px 10px', borderRadius: 6, fontWeight: 600, lineHeight: 1.45 }}>
-                      ⚠️ Lưu ý: Suất chiếu này chưa có vé nào được quét từ App (Tập A = 0). Để kiểm tra tính năng phát hiện 'Vắng khách / Ghế trống có vé' (Missing Guest), vui lòng quét vé QR cho suất chiếu này trước khi chạy AI.
-                    </div>
-                  )}
-
-                  {/* Tập A & Tập B */}
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, fontSize: 12 }}>
                     <div style={{ background: '#FFFFFF', padding: '8px 10px', borderRadius: 6, border: '1px solid #E2E8F0' }}>
                       <div style={{ color: '#64748B', fontWeight: 600, marginBottom: 2 }}>Tập A (Vé đã soát):</div>
-                      <div style={{ fontWeight: 700, color: '#16A34A' }}>
-                        {aiAnalysisResult.summary?.tap_A_from_app?.length > 0
-                          ? aiAnalysisResult.summary.tap_A_from_app.join(', ')
-                          : 'Chưa có vé nào'}
-                      </div>
+                      <div style={{ fontWeight: 700, color: '#16A34A' }}>{aiAnalysisResult.summary?.tap_A_from_app?.join(', ') || 'Chưa có vé'}</div>
                     </div>
                     <div style={{ background: '#FFFFFF', padding: '8px 10px', borderRadius: 6, border: '1px solid #E2E8F0' }}>
-                      <div style={{ color: '#64748B', fontWeight: 600, marginBottom: 2 }}>Tập B (Camera thấy ngồi):</div>
-                      <div style={{ fontWeight: 700, color: '#2563EB' }}>
-                        {aiAnalysisResult.summary?.tap_B_from_camera?.length > 0
-                          ? aiAnalysisResult.summary.tap_B_from_camera.join(', ')
-                          : 'Không phát hiện người'}
-                      </div>
+                      <div style={{ color: '#64748B', fontWeight: 600, marginBottom: 2 }}>Tập B (Camera thấy):</div>
+                      <div style={{ fontWeight: 700, color: '#2563EB' }}>{aiAnalysisResult.summary?.tap_B_from_camera?.join(', ') || 'Không có người'}</div>
                     </div>
                   </div>
-
-                  {/* Chi tiết cảnh báo vi phạm */}
                   {aiAnalysisResult.alerts?.illegal_occupants?.length > 0 && (
-                    <div style={{ background: '#FEF2F2', border: '1px solid #FECACA', borderRadius: 6, padding: '8px 12px', fontSize: 12 }}>
-                      <strong style={{ color: '#DC2626' }}>Ngồi sai ghế / Chưa có vé: </strong>
-                      <span style={{ color: '#991B1B', fontWeight: 700 }}>
-                        {aiAnalysisResult.alerts.illegal_occupants.join(', ')}
-                      </span>
+                    <div style={{ background: '#FEF2F2', border: '1px solid #FECACA', borderRadius: 6, padding: '8px 12px', fontSize: 12, color: '#991B1B', fontWeight: 700 }}>
+                      Ngồi sai ghế / Không vé: {aiAnalysisResult.alerts.illegal_occupants.join(', ')}
                     </div>
                   )}
-
                   {aiAnalysisResult.alerts?.missing_guests?.length > 0 && (
-                    <div style={{ background: '#FEFCE8', border: '1px solid #FEF08A', borderRadius: 6, padding: '8px 12px', fontSize: 12 }}>
-                      <strong style={{ color: '#CA8A04' }}>Vé đã soát nhưng chưa thấy khách ngồi: </strong>
-                      <span style={{ color: '#854D0E', fontWeight: 700 }}>
-                        {aiAnalysisResult.alerts.missing_guests.join(', ')}
-                      </span>
-                    </div>
-                  )}
-
-                  {(!aiAnalysisResult.alerts?.illegal_occupants?.length && !aiAnalysisResult.alerts?.missing_guests?.length) && (
-                    <div style={{ background: '#F0FDF4', border: '1px solid #BBF7D0', borderRadius: 6, padding: '8px 12px', color: '#16A34A', fontSize: 12, fontWeight: 700 }}>
-                      ✅ TẤT CẢ KHỚP 100%! Vị trí người ngồi khớp chính xác với vé đã soát.
+                    <div style={{ background: '#FEFCE8', border: '1px solid #FEF08A', borderRadius: 6, padding: '8px 12px', fontSize: 12, color: '#854D0E', fontWeight: 700 }}>
+                      Vé đã soát nhưng chưa thấy ngồi: {aiAnalysisResult.alerts.missing_guests.join(', ')}
                     </div>
                   )}
                 </div>
               )}
             </div>
 
-            {/* Footer Modal */}
-            <div style={{ padding: '10px 20px', background: '#F8FAFC', borderTop: '1px solid #CBD5E1', display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-              <button
-                onClick={() => setAiRunModal(null)}
-                style={{ background: '#FFFFFF', border: '1px solid #CBD5E1', color: '#0F172A', padding: '6px 16px', borderRadius: 6, fontWeight: 700, fontSize: 12.5, cursor: 'pointer' }}
-              >
+            <div style={{ padding: '10px 20px', background: '#F8FAFC', borderTop: '1px solid #CBD5E1', display: 'flex', justifyContent: 'flex-end' }}>
+              <button onClick={() => setAiRunModal(null)} style={{ background: '#FFFFFF', border: '1px solid #CBD5E1', color: '#0F172A', padding: '6px 16px', borderRadius: 6, fontWeight: 700, fontSize: 12.5, cursor: 'pointer' }}>
                 Đóng
               </button>
             </div>
           </div>
         </div>
       )}
-
     </div>
   );
 }
