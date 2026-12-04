@@ -5,43 +5,52 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
 
 import 'package:mobile_app/core/database/hive_service.dart';
-
 import 'package:mobile_app/features/alerts/presentation/cs_damaged_seat_screen.dart';
-import 'package:mobile_app/features/rooms/presentation/cs_seat_map_screen.dart';
 
 void main() {
   group('Báo ghế hư', () {
-    setUp(() {
-                });
-
     testWidgets(
-      'Không còn ghế chọn sẵn; chọn ở Sơ đồ ghế hiện ở màn Báo ghế hư',
+      'Không còn ghế chọn sẵn; chọn và bỏ chọn ghế trực tiếp trên sơ đồ Báo ghế hư',
       (tester) async {
-        tester.view.physicalSize = const Size(1080, 2400);
-        tester.view.devicePixelRatio = 3;
+        tester.view.physicalSize = const Size(1440, 2800);
+        tester.view.devicePixelRatio = 2;
         addTearDown(tester.view.reset);
 
-        await tester.pumpWidget(const MaterialApp(home: CSSeatMapScreen(roomId: 'room1', showId: 'show1')));
-        
+        await tester.pumpWidget(
+          const MaterialApp(home: CSDamagedSeatScreen(roomId: 'room1')),
+        );
+        await tester.pumpAndSettle();
 
+        // Ban đầu không có ghế nào được chọn sẵn.
+        expect(find.text('Chưa chọn ghế nào'), findsOneWidget);
+
+        // Chạm chọn F5 và H1 trên sơ đồ 2D.
+        await tester.ensureVisible(find.text('F5'));
         await tester.tap(find.text('F5'));
         await tester.pump();
+
         await tester.ensureVisible(find.text('H1'));
         await tester.tap(find.text('H1'));
         await tester.pump();
 
-        
+        expect(find.text('Ghế đã chọn (2)'), findsOneWidget);
+        expect(find.widgetWithText(InputChip, 'F5'), findsOneWidget);
+        expect(find.widgetWithText(InputChip, 'H1'), findsOneWidget);
 
-        await tester.pumpWidget(const MaterialApp(home: CSDamagedSeatScreen()));
-        
-        // Chip F5 và H1 (ngoài ô trên sơ đồ) phải có mặt.
-        
-        
-
-        // Chạm lại F5 trên sơ đồ -> bỏ chọn.
+        // Chạm lại F5 trên sơ đồ -> bỏ chọn F5, chỉ còn H1.
+        await tester.ensureVisible(find.text('F5').first);
         await tester.tap(find.text('F5').first);
         await tester.pump();
-        
+
+        expect(find.text('Ghế đã chọn (1)'), findsOneWidget);
+        expect(find.widgetWithText(InputChip, 'F5'), findsNothing);
+        expect(find.widgetWithText(InputChip, 'H1'), findsOneWidget);
+
+        // Bấm 'Bỏ chọn tất cả' -> trở về trạng thái trống.
+        await tester.ensureVisible(find.text('Bỏ chọn tất cả'));
+        await tester.tap(find.text('Bỏ chọn tất cả'));
+        await tester.pump();
+        expect(find.text('Chưa chọn ghế nào'), findsOneWidget);
       },
     );
   });
@@ -81,15 +90,12 @@ void main() {
       await HiveService.clearTicketsAfterSync(
         HiveService.getAllScannedTickets(),
       );
-      
 
-      HiveService.findScanRecord('T-001');
-      
-      
-      
-
-      
-      
+      expect(HiveService.getAllScannedTickets(), isEmpty);
+      final found = HiveService.findScanRecord('T-001');
+      expect(found, isNotNull);
+      expect(found!.seat, equals('F5'));
+      expect(found.room, equals('room1'));
     });
   });
 }

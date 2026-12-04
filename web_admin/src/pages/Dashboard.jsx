@@ -447,7 +447,11 @@ export default function Dashboard() {
         {/* PHIẾU ĐIỀU HÀNH PHÒNG CHIẾU CÓ CẢNH BÁO (GOM NHÓM & XỬ LÝ 1 CHẠM) */}
         {groupedAlerts.length > 0 && (
           <div style={{ padding: '0 16px 12px 16px', display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {groupedAlerts.map(g => (
+            {groupedAlerts.map(g => {
+              const seatAlertCount = Array.isArray(g.all_alerted_seats) && g.all_alerted_seats.length > 0
+                ? g.all_alerted_seats.length
+                : (g.seat_alerts_count ?? g.total_alerts);
+              return (
               <div
                 key={`${g.room_id}-${g.show_id}`}
                 style={{
@@ -463,7 +467,7 @@ export default function Dashboard() {
                 }}
               >
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <span style={{ fontWeight: 800, fontSize: 13.5, color: '#991B1B' }}>
                       🚨 {g.room_id.toUpperCase()} • SUẤT {g.show_id}
                     </span>
@@ -476,8 +480,21 @@ export default function Dashboard() {
                       borderRadius: 4,
                       border: '1px solid #FECACA',
                     }}>
-                      {g.total_alerts} ghế bất thường
+                      {seatAlertCount} ghế bất thường
                     </span>
+                    {g.over_capacity && (
+                      <span style={{
+                        background: '#FEF3C7',
+                        color: '#B45309',
+                        fontSize: 11,
+                        fontWeight: 700,
+                        padding: '2px 8px',
+                        borderRadius: 4,
+                        border: '1px solid #FCD34D',
+                      }}>
+                        Vượt ngưỡng tải
+                      </span>
+                    )}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 18, fontSize: 13, color: '#334155', flexWrap: 'wrap' }}>
                     <span>🎟️ Số vé đã quét: <strong style={{ color: '#0F172A' }}>{g.scanned_tickets_count}</strong></span>
@@ -515,7 +532,7 @@ export default function Dashboard() {
                     }}
                   >
                     <Check size={14} />
-                    <span>XỬ LÝ VI PHẠM ({g.total_alerts} GHẾ)</span>
+                    <span>XỬ LÝ VI PHẠM ({seatAlertCount} GHẾ)</span>
                   </button>
                   <button
                     onClick={() => handleResolveRoom(g.room_id, g.show_id, 'ticket_verified')}
@@ -538,7 +555,8 @@ export default function Dashboard() {
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
 

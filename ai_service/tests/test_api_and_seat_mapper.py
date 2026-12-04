@@ -99,6 +99,29 @@ class TestSeatMapperAndSecurity(unittest.TestCase):
         tap_b = process_ai_detections([child_e03, person_g02, couple_g01], seats_cfg)
         self.assertEqual(tap_b, {"E03", "G01", "G02"})
 
+        # 3. Chặn tràn nội vùng F09 -> F10 khi cả 2 hộp nằm gọn trong F09 và không giao F10
+        f_cfg = {
+            "F09": [[1129, 352], [1182, 352], [1182, 429], [1129, 429]],
+            "F10": [[1192, 356], [1241, 356], [1241, 429], [1192, 429]],
+        }
+        f09_main = (1147.1, 377.4, 0.72, 33.3, 42.7)
+        f09_dup = (1165.0, 382.0, 0.43, 31.3, 41.1)
+        self.assertEqual(process_ai_detections([f09_main, f09_dup], f_cfg), {"F09"})
+
+        # 4. Chặn tràn H09 -> H10 ở hàng xa vừa nhưng vẫn bảo toàn khách hàng K cực xa (K05/K06)
+        hk_cfg = {
+            "H09": [[1102, 222], [1148, 222], [1148, 278], [1102, 278]],
+            "H10": [[1157, 226], [1202, 226], [1202, 279], [1157, 279]],
+            "K05": [[802, 60], [840, 60], [840, 101], [802, 101]],
+            "K06": [[848, 60], [886, 60], [886, 101], [848, 101]],
+            "K07": [[894, 60], [933, 60], [933, 104], [894, 104]],
+        }
+        h09_main = (1121.4, 240.5, 0.68, 26.9, 32.9)
+        h09_dup = (1142.9, 239.9, 0.60, 26.9, 32.0)
+        k05_occ = (817.8, 75.6, 0.82, 23.5, 28.1)
+        k06_edge = (831.4, 71.3, 0.35, 20.0, 23.8)
+        self.assertEqual(process_ai_detections([h09_main, h09_dup, k05_occ, k06_edge], hk_cfg), {"H09", "K05", "K06"})
+
 
 class TestApiAndStrictRules(unittest.TestCase):
     @classmethod
@@ -534,8 +557,9 @@ class TestApiAndStrictRules(unittest.TestCase):
 
             max_alert_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM alerts").fetchone()[0]
 
-            # 1. Tạo 2 cảnh báo vi phạm cho phòng
+            # 1. Tạo 2 cảnh báo vi phạm ghế + 1 cờ tổng hợp over_capacity (seat_id=None)
             save_alerts(valid_room, valid_show, "illegal_occupant", ["Z01", "Z02"])
+            save_alerts(valid_room, valid_show, "over_capacity", [None])
 
             # 2. Gọi GET /api/v1/alerts -> Kiểm tra cấu trúc trả về
             res = self.client.get(f"/api/v1/alerts?room_id={valid_room}")
@@ -544,7 +568,7 @@ class TestApiAndStrictRules(unittest.TestCase):
             self.assertEqual(data["status"], "success")
             self.assertIn("grouped_alerts", data)
 
-            # Kiểm tra cụm gom nhóm
+            # Kiểm tra cụm gom nhóm (tách over_capacity khỏi số ghế vi phạm — không bị lệch +1)
             groups = [g for g in data["grouped_alerts"] if g["room_id"] == valid_room and g["show_id"] == valid_show]
             self.assertEqual(len(groups), 1)
             grp = groups[0]
@@ -554,6 +578,10 @@ class TestApiAndStrictRules(unittest.TestCase):
             self.assertIn("total_alerts", grp)
             self.assertIn("Z01", grp["all_alerted_seats"])
             self.assertIn("Z02", grp["all_alerted_seats"])
+            self.assertTrue(grp["over_capacity"])
+            self.assertEqual(grp["seat_alerts_count"], len(grp["all_alerted_seats"]))
+            self.assertEqual(grp["total_alerts"], len(grp["all_alerted_seats"]))
+            self.assertGreater(grp["raw_alert_count"], grp["seat_alerts_count"])
 
             # 3. Kiểm tra API Xử lý 1 chạm: POST /api/v1/resolve_room_alerts
             # 3A: Không gửi token -> chặn 401 Unauthorized
@@ -723,6 +751,173 @@ class TestApiAndStrictRules(unittest.TestCase):
                 "DELETE FROM tickets WHERE room_id=? AND show_id=? AND seat_id IN ('F01', 'F02', 'H09', 'E08')",
                 (valid_room, valid_show),
             )
+            conn.execute("DELETE FROM alerts WHERE id > ?", (max_alert_id,))
+            conn.commit()
+            conn.close()
+
+    def test_10_mobile_manual_ai_scan_and_virtual_cctv_cooldown(self):
+        """Phương án A: Nút Quét AI từ App nhân viên (POST /api/v1/rooms/{room_id}/scan_now)
+        - Chặn 401 khi thiếu Bearer Token, chặn 404 khi sai suất chiếu.
+        - Trích xuất khung hình trực tiếp từ Virtual CCTV trên Server (room3 -> room3_cctv_30min.mp4; room1/2/4 -> nguồn Rạp 1).
+        - Không bao giờ trả ảnh thô khách hàng về điện thoại.
+        - Áp dụng cooldown chống spam theo từng phòng chiếu (HTTP 429 + retry_after_seconds)."""
+        from database import get_inference_logs
+        import main as ai_main
+
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            r3_row = conn.execute(
+                "SELECT show_id FROM showtimes WHERE room_id='room3' AND status='scheduled' ORDER BY end_at DESC LIMIT 1"
+            ).fetchone()
+            r1_row = conn.execute(
+                "SELECT show_id FROM showtimes WHERE room_id='room1' AND status='scheduled' ORDER BY end_at DESC LIMIT 1"
+            ).fetchone()
+            self.assertIsNotNone(r3_row)
+            self.assertIsNotNone(r1_row)
+            show_r3 = r3_row[0]
+            show_r1 = r1_row[0]
+
+            max_log_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM ai_inference_logs").fetchone()[0]
+            max_alert_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM alerts").fetchone()[0]
+
+            with ai_main._ROOM_SCAN_LOCK:
+                ai_main._ROOM_MANUAL_SCAN_LAST_AT.clear()
+                ai_main._USER_MANUAL_SCAN_LAST_AT.clear()
+
+            staff_token = create_token(user_id=2)
+            staff2_token = create_token(user_id=1)
+            auth_headers = {"Authorization": f"Bearer {staff_token}"}
+            auth_headers_2 = {"Authorization": f"Bearer {staff2_token}"}
+
+            # 0. Kiểm tra bộ lọc đoạn tối đèn của cam.mp4: KHÔNG BAO GIỜ chọn mốc trong đoạn bật đèn/ra về (900s..2920s)
+            for fake_epoch in range(0, 5000, 37):
+                ts = ai_main._select_active_video_timestamp("cam.mp4", 4043.9, now_epoch=float(fake_epoch))
+                self.assertFalse(
+                    900.0 < ts < 2920.0,
+                    f"cam.mp4 chọn nhầm mốc sáng đèn/khách ra về: {ts}s",
+                )
+
+            # 1. Thiếu Bearer Token -> 401
+            res_unauth = self.client.post(
+                "/api/v1/rooms/room3/scan_now",
+                json={"show_id": show_r3},
+            )
+            self.assertEqual(res_unauth.status_code, 401)
+
+            # 2. Suất chiếu không tồn tại -> 404
+            res_404 = self.client.post(
+                "/api/v1/rooms/room3/scan_now",
+                json={"show_id": "2099-01-01T00:00"},
+                headers=auth_headers,
+            )
+            self.assertEqual(res_404.status_code, 404)
+
+            # 3. Quét thành công phòng 3 từ video room3_cctv_30min.mp4
+            res_r3 = self.client.post(
+                "/api/v1/rooms/room3/scan_now",
+                json={"show_id": show_r3},
+                headers=auth_headers,
+            )
+            self.assertEqual(res_r3.status_code, 200)
+            body_r3 = res_r3.json()
+            self.assertEqual(body_r3["status"], "success")
+            self.assertEqual(body_r3["trigger_source"], "STAFF_MOBILE_MANUAL")
+            self.assertIn("camera_capture", body_r3)
+            self.assertEqual(body_r3["camera_capture"]["camera_mode"], "VIRTUAL_CCTV_VIDEO")
+            self.assertEqual(body_r3["camera_capture"]["source_file"], "room3_cctv_30min.mp4")
+            self.assertGreaterEqual(body_r3["cooldown_seconds"], 1)
+            self.assertGreaterEqual(body_r3["global_cooldown_seconds"], 1)
+            # Bảo mật khách hàng: tuyệt đối không lộ ảnh thô hay base64 về thiết bị nhân viên
+            for forbidden_key in ("image", "image_base64", "frame_base64", "raw_frame"):
+                self.assertNotIn(forbidden_key, body_r3)
+
+            # 3B. Kiểm tra GET /api/v1/alerts trả về đúng nguồn kích hoạt STAFF_MOBILE_MANUAL + triggered_by_id=2 ('Kết quả của bạn')
+            res_alerts_r3 = self.client.get("/api/v1/alerts?room_id=room3")
+            self.assertEqual(res_alerts_r3.status_code, 200)
+            r3_groups = [
+                g for g in res_alerts_r3.json().get("grouped_alerts", [])
+                if g["room_id"] == "room3" and g["show_id"] == show_r3
+            ]
+            self.assertEqual(len(r3_groups), 1)
+            self.assertEqual(r3_groups[0]["trigger_source"], "STAFF_MOBILE_MANUAL")
+            self.assertEqual(r3_groups[0]["triggered_by_id"], 2)
+
+            # 4. Bấm quét phòng 3 ngay lập tức lần 2 -> 429 Cooldown (scope=room)
+            res_cd = self.client.post(
+                "/api/v1/rooms/room3/scan_now",
+                json={"show_id": show_r3},
+                headers=auth_headers,
+            )
+            self.assertEqual(res_cd.status_code, 429)
+            cd_body = res_cd.json()
+            self.assertEqual(cd_body["status"], "cooldown")
+            self.assertEqual(cd_body["cooldown_scope"], "room")
+            self.assertGreaterEqual(cd_body["retry_after_seconds"], 1)
+
+            # 4B. Cùng nhân viên đó bấm nhảy sang phòng 1 ngay lập tức (<5s) -> 429 Cooldown (scope=user chống spam nhiều phòng)
+            res_user_cd = self.client.post(
+                "/api/v1/rooms/room1/scan_now",
+                json={"show_id": show_r1},
+                headers=auth_headers,
+            )
+            self.assertEqual(res_user_cd.status_code, 429)
+            self.assertEqual(res_user_cd.json()["cooldown_scope"], "user")
+
+            # 5. Kiểm tra endpoint GET /api/v1/rooms/room3/scan_status báo cooldown còn lại > 0
+            res_status = self.client.get("/api/v1/rooms/room3/scan_status", headers=auth_headers)
+            self.assertEqual(res_status.status_code, 200)
+            st_body = res_status.json()
+            self.assertGreaterEqual(st_body["cooldown_remaining_seconds"], 1)
+            self.assertGreaterEqual(st_body["user_cooldown_remaining_seconds"], 1)
+            self.assertEqual(st_body["source_file"], "room3_cctv_30min.mp4")
+
+            # 6. Tài khoản khác bấm quét phòng 1 (dùng chung video Rạp 1 với room2/room4) -> 200 OK ngay lập tức
+            src_r1 = ai_main._resolve_room_camera_source("room1")
+            src_r2 = ai_main._resolve_room_camera_source("room2")
+            src_r4 = ai_main._resolve_room_camera_source("room4")
+            self.assertEqual(src_r1.get("kind"), src_r2.get("kind"))
+            self.assertEqual(src_r1.get("kind"), src_r4.get("kind"))
+
+            res_r1 = self.client.post(
+                "/api/v1/rooms/room1/scan_now",
+                json={"show_id": show_r1},
+                headers=auth_headers_2,
+            )
+            self.assertEqual(res_r1.status_code, 200)
+            body_r1 = res_r1.json()
+            self.assertEqual(body_r1["trigger_source"], "STAFF_MOBILE_MANUAL")
+            self.assertEqual(body_r1["camera_capture"]["camera_mode"], "VIRTUAL_CCTV_VIDEO")
+            ts_r1 = body_r1["camera_capture"]["video_timestamp_sec"]
+            self.assertFalse(900.0 < ts_r1 < 2920.0)
+
+            logs = get_inference_logs(room_id="room1", show_id=show_r1, limit=5)
+            self.assertTrue(any(lg.get("trigger_source") == "STAFF_MOBILE_MANUAL" for lg in logs))
+
+            # 7. Bảo vệ kết quả STAFF_MOBILE_MANUAL không bị cleanup_finished_showtimes_alerts xóa nhầm ngay lập tức
+            past_row = conn.execute(
+                "SELECT room_id, show_id FROM showtimes WHERE status='scheduled' AND end_at < datetime('now','localtime') ORDER BY end_at DESC LIMIT 1"
+            ).fetchone()
+            if past_row:
+                from database import save_alerts as _save_alerts, get_active_alerts as _get_active_alerts
+                _save_alerts(
+                    past_row[0],
+                    past_row[1],
+                    "illegal_occupant",
+                    ["Z99"],
+                    trigger_source="STAFF_MOBILE_MANUAL",
+                    triggered_by_id=2,
+                    triggered_by_name="Test Staff",
+                )
+                active_past = _get_active_alerts(past_row[0])
+                self.assertTrue(
+                    any(a["show_id"] == past_row[1] and a["seat_id"] == "Z99" for a in active_past),
+                    "Cảnh báo STAFF_MOBILE_MANUAL vừa tạo không được bị xóa ngay bởi cleanup_finished_showtimes_alerts",
+                )
+        finally:
+            with ai_main._ROOM_SCAN_LOCK:
+                ai_main._ROOM_MANUAL_SCAN_LAST_AT.clear()
+                ai_main._USER_MANUAL_SCAN_LAST_AT.clear()
+            conn.execute("DELETE FROM ai_inference_logs WHERE id > ?", (max_log_id,))
             conn.execute("DELETE FROM alerts WHERE id > ?", (max_alert_id,))
             conn.commit()
             conn.close()

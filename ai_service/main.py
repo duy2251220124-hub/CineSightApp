@@ -4,9 +4,9 @@ import os
 import re
 sys.path.append(os.path.dirname(__file__))
 
-from typing import Optional
+from typing import List, Optional
 from fastapi import FastAPI, UploadFile, File, Form, Body, Request
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import JSONResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -49,7 +49,15 @@ from database import (
 )
 from security import create_token, verify_token
 from seat_mapper import load_seats_config, process_ai_detections, generate_alerts, suppress_bag_overlapping_heads
+from scan_snapshot import (
+    save_scan_snapshot,
+    build_snapshot_context,
+    render_annotated_snapshot_bytes,
+    load_raw_snapshot_bytes,
+    load_empty_snapshot_bytes,
+)
 from bag_verifier import HeadVsBagVerifier
+from ir_pipeline import preprocess_ir_frame, predict_heads_ir
 from movies_repo import (
     ConflictError,
     init_movies_tables,
@@ -190,6 +198,11 @@ init_db()
 init_movies_tables()
 
 WEB_ADMIN_DIST = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "web_admin", "dist"))
+NO_CACHE_HTML_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
 
 
 @app.get("/")
@@ -197,7 +210,7 @@ def health_check(request: Request = None):
     accept = request.headers.get("accept", "") if request else ""
     index_path = os.path.join(WEB_ADMIN_DIST, "index.html")
     if "text/html" in accept and os.path.isfile(index_path):
-        return FileResponse(index_path)
+        return FileResponse(index_path, headers=NO_CACHE_HTML_HEADERS)
     return {"status": "CineSight AI Service đang chạy", "version": "2.0.0"}
 
 @app.post("/api/v1/sync_tickets")
@@ -333,20 +346,14 @@ async def analyze_cinema_room(
             content={"error": "Dữ liệu tải lên không phải là định dạng ảnh hợp lệ (JPEG/PNG)."}
         )
 
-    # Vấn đề 2: tiền kiểm tra chất lượng ảnh (cảnh báo mềm, không chặn cứng)
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    brightness = round(float(np.mean(gray)), 2)
-    sharpness = round(float(cv2.Laplacian(gray, cv2.CV_64F).var()), 2)
+    # Giữ bản sao khung hình camera gốc trước khi cân bằng sáng CLAHE (dùng cho ảnh "Lúc chưa quét")
+    raw_frame_for_snapshot = img.copy()
+
+    # Tiền xử lý đồng nhất hồng ngoại đơn sắc (B=G=R) + cân bằng sáng cục bộ CLAHE khi thiếu sáng
+    img, brightness, sharpness, clahe_applied = preprocess_ir_frame(raw_frame_for_snapshot)
     quality_warnings = []
-    clahe_applied = False
-    if brightness < 40.0:
+    if brightness < 45.0:
         quality_warnings.append("LOW_LIGHT")
-        lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
-        l_ch, a_ch, b_ch = cv2.split(lab)
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        l_ch = clahe.apply(l_ch)
-        img = cv2.cvtColor(cv2.merge((l_ch, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
-        clahe_applied = True
     if sharpness < 35.0:
         quality_warnings.append("LOW_SHARPNESS")
 
@@ -360,29 +367,54 @@ async def analyze_cinema_room(
     from database import save_inference_log
 
     t_start = time.perf_counter()
-    detected_heads = []
-    model_names = getattr(model, "names", None) or {}
-    is_two_class = len(model_names) >= 2
-    pred_classes = [0, 1] if is_two_class else [0]
-    pred_conf = min(MODEL_CONF, 0.22) if is_two_class else MODEL_CONF
-    results = model.predict(img, conf=pred_conf, iou=0.45, imgsz=MODEL_IMGSZ, classes=pred_classes, augment=False, verbose=False)
-    raw_head_boxes = []
-    raw_bag_boxes = []
-    for r in results:
-        for box in r.boxes:
-            x1, y1, x2, y2 = box.xyxy[0].tolist()
-            conf = float(box.conf[0].item()) if box.conf is not None and len(box.conf) > 0 else 1.0
-            cls_id = int(box.cls[0].item()) if box.cls is not None and len(box.cls) > 0 else 0
-            if cls_id == 1:
-                raw_bag_boxes.append((x1, y1, x2, y2, conf))
-            elif conf >= MODEL_CONF:
-                raw_head_boxes.append((x1, y1, x2, y2, conf))
 
-    # Khử dự đoán giả của lớp 'head' chồng lên lớp 'bag' (nếu chạy model 2 lớp)
-    clean_head_boxes = suppress_bag_overlapping_heads(raw_head_boxes, raw_bag_boxes)
-    # Tầng 2 (Stage 2 Cascade): Mạng CNN xác thực ngữ cảnh Đầu người vs Balo/Áo khoác/Mũ bảo hiểm
-    if bag_verifier is not None and clean_head_boxes:
-        clean_head_boxes = bag_verifier.filter_head_boxes(img, clean_head_boxes)
+    def _run_yolo_and_bag_inference(frame_bgr):
+        with _AI_INFERENCE_LOCK:
+            model_names = getattr(model, "names", None) or {}
+            is_two_class = len(model_names) >= 2
+            if is_two_class:
+                pred_conf = min(MODEL_CONF, 0.22)
+                results = model.predict(
+                    frame_bgr,
+                    conf=pred_conf,
+                    iou=0.45,
+                    imgsz=MODEL_IMGSZ,
+                    classes=[0, 1],
+                    augment=False,
+                    verbose=False,
+                )
+                raw_head_boxes = []
+                raw_bag_boxes = []
+                for r in results:
+                    for box in r.boxes:
+                        x1, y1, x2, y2 = box.xyxy[0].tolist()
+                        conf = float(box.conf[0].item()) if box.conf is not None and len(box.conf) > 0 else 1.0
+                        cls_id = int(box.cls[0].item()) if box.cls is not None and len(box.cls) > 0 else 0
+                        if cls_id == 1:
+                            raw_bag_boxes.append((x1, y1, x2, y2, conf))
+                        elif conf >= MODEL_CONF:
+                            raw_head_boxes.append((x1, y1, x2, y2, conf))
+                clean_boxes = suppress_bag_overlapping_heads(raw_head_boxes, raw_bag_boxes)
+                if bag_verifier is not None and clean_boxes:
+                    clean_boxes = bag_verifier.filter_head_boxes(frame_bgr, clean_boxes)
+            else:
+                # Phương án 2 + Tối ưu đám đông Rạp 1, 2, 4:
+                # Batch-2 Symmetric Flip WBF + Cửa sổ phóng đại hàng xa 1:1 (J, K, L) + Xác thực 4 kênh V3
+                clean_boxes = predict_heads_ir(
+                    model,
+                    frame_bgr,
+                    conf=MODEL_CONF,
+                    iou=0.45,
+                    imgsz=MODEL_IMGSZ,
+                    use_flip_wbf=MODEL_FLIP_WBF,
+                    already_preprocessed=True,
+                    verifier=bag_verifier,
+                    use_far_zoom=True,
+                )
+            return clean_boxes
+
+    clean_head_boxes = await asyncio.to_thread(_run_yolo_and_bag_inference, img)
+    detected_heads = []
     for x1, y1, x2, y2, conf in clean_head_boxes:
         cx = ((x1 + x2) / 2.0) * scale_x
         cy = (y1 + 0.78 * (y2 - y1)) * scale_y
@@ -391,7 +423,7 @@ async def analyze_cinema_room(
         detected_heads.append((cx, cy, conf, bw, bh))
     t_after_yolo = time.perf_counter()
 
-    tap_B = process_ai_detections(detected_heads, seats_config, img=img)
+    tap_B, seat_boxes_1920 = process_ai_detections(detected_heads, seats_config, img=img, return_details=True)
     valid_people_count = len(tap_B)
     t_after_map = time.perf_counter()
 
@@ -420,7 +452,27 @@ async def analyze_cinema_room(
         else "MANUAL"
     )
 
-    refresh_info = refresh_showtime_alerts(room_id, show_id, alert_result)
+    caller_user = _extract_bearer_user(request) if request is not None else None
+    ctx_actor = _CURRENT_SCAN_ACTOR.get() if "_CURRENT_SCAN_ACTOR" in globals() else None
+    actor_id = (
+        ctx_actor.get("id")
+        if isinstance(ctx_actor, dict) and ctx_actor.get("id") is not None
+        else (caller_user.get("id") if caller_user else None)
+    )
+    actor_name = (
+        ctx_actor.get("name")
+        if isinstance(ctx_actor, dict) and ctx_actor.get("name")
+        else ((caller_user.get("name") or caller_user.get("username")) if caller_user else None)
+    )
+
+    refresh_info = refresh_showtime_alerts(
+        room_id,
+        show_id,
+        alert_result,
+        trigger_source=clean_trigger_source,
+        triggered_by_id=actor_id,
+        triggered_by_name=actor_name,
+    )
 
     save_inference_log(
         room_id=room_id,
@@ -439,6 +491,20 @@ async def analyze_cinema_room(
         mapping_time_ms=mapping_time_ms,
         trigger_source=clean_trigger_source,
     )
+
+    try:
+        save_scan_snapshot(
+            room_id=room_id,
+            show_id=show_id,
+            raw_bgr=raw_frame_for_snapshot,
+            tap_A=tap_A,
+            tap_B=tap_B,
+            alert_result=alert_result,
+            seat_boxes_1920=seat_boxes_1920,
+            trigger_source=clean_trigger_source,
+        )
+    except Exception as snap_err:
+        print(f"[CẢNH BÁO] Không lưu được ảnh đối soát camera: {snap_err}")
 
     no_tickets_warning = len(tap_A) == 0
     verification_note = (
@@ -499,6 +565,77 @@ def fetch_alerts(room_id: str = None):
         "total_active_alerts": len(alerts),
         "total_active_rooms": len(grouped),
     }
+
+
+@app.get("/api/v1/alerts/snapshot/{room_id}/info")
+def fetch_alert_snapshot_info(room_id: str, show_id: str = None):
+    """Trả về thông tin khung hình trước/sau quét AI và tọa độ % các ô ghế vi phạm để bấm trực tiếp trên ảnh."""
+    try:
+        ctx = build_snapshot_context(room_id, show_id=show_id)
+        return {
+            "status": "success",
+            "room_id": ctx["room_id"],
+            "show_id": ctx["show_id"],
+            "has_live_snapshot": ctx["has_live_snapshot"],
+            "snapshot_source": ctx["snapshot_source"],
+            "captured_at": ctx["captured_at"],
+            "trigger_source": ctx["trigger_source"],
+            "image_width": ctx["image_width"],
+            "image_height": ctx["image_height"],
+            "violation_seats": ctx["violation_seats"],
+            "missing_seats": ctx["missing_seats"],
+            "valid_seated_seats": ctx["valid_seated_seats"],
+            "seat_regions": [
+                {
+                    "seat_id": r["seat_id"],
+                    "status": r["status"],
+                    "x_pct": r["x_pct"],
+                    "y_pct": r["y_pct"],
+                    "w_pct": r["w_pct"],
+                    "h_pct": r["h_pct"],
+                }
+                for r in ctx["seat_regions"]
+            ],
+        }
+    except LookupError as le:
+        return JSONResponse(status_code=404, content={"error": str(le)})
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"Lỗi tải thông tin ảnh cảnh báo: {e}"})
+
+
+@app.get("/api/v1/alerts/snapshot/{room_id}")
+def fetch_alert_snapshot_image(room_id: str, show_id: str = None, mode: str = "annotated"):
+    """Trả về ảnh JPEG phòng ghế trống (mode=empty), ảnh gốc lúc quét (mode=raw) hoặc ảnh đã quét khoanh đỏ vi phạm kèm mã ghế (mode=annotated)."""
+    clean_mode = str(mode or "annotated").strip().lower()
+    if clean_mode not in ("empty", "raw", "annotated"):
+        return JSONResponse(
+            status_code=400,
+            content={"error": "Tham số mode chỉ chấp nhận 'empty' (ghế trống), 'raw' (ảnh gốc lúc quét) hoặc 'annotated' (ảnh vi phạm đã quét)."},
+        )
+    try:
+        ctx = build_snapshot_context(room_id, show_id=show_id)
+        if clean_mode == "empty":
+            jpg_bytes = load_empty_snapshot_bytes(ctx)
+        elif clean_mode == "raw":
+            jpg_bytes = load_raw_snapshot_bytes(ctx)
+        else:
+            jpg_bytes = render_annotated_snapshot_bytes(ctx)
+        return Response(
+            content=jpg_bytes,
+            media_type="image/jpeg",
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "X-Snapshot-Source": ctx["snapshot_source"],
+            },
+        )
+    except LookupError as le:
+        return JSONResponse(status_code=404, content={"error": str(le)})
+    except ValueError as ve:
+        return JSONResponse(status_code=400, content={"error": str(ve)})
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"Lỗi dựng ảnh cảnh báo camera: {e}"})
 
 @app.post("/api/v1/resolve_room_alerts")
 @app.post("/api/v1/alerts/resolve_room")
@@ -605,15 +742,21 @@ def delete_room_endpoint(room_id: str, request: Request):
 
 
 @app.get("/api/v1/calibration_image/{room_id}")
-def get_calibration_image(room_id: str):
+def get_calibration_image(room_id: str, raw: bool = False):
     clean_room_id = room_id.replace("seats_config_", "")
     calib_dir = os.path.join(os.path.dirname(__file__), "calibration_images")
     annotated_path = os.path.join(calib_dir, f"{clean_room_id}_annotated.jpg")
-    if os.path.exists(annotated_path):
-        return FileResponse(annotated_path, media_type="image/jpeg")
     raw_path = os.path.join(calib_dir, f"{clean_room_id}.jpg")
-    if os.path.exists(raw_path):
-        return FileResponse(raw_path, media_type="image/jpeg")
+    if raw:
+        if os.path.exists(raw_path):
+            return FileResponse(raw_path, media_type="image/jpeg")
+        if os.path.exists(annotated_path):
+            return FileResponse(annotated_path, media_type="image/jpeg")
+    else:
+        if os.path.exists(annotated_path):
+            return FileResponse(annotated_path, media_type="image/jpeg")
+        if os.path.exists(raw_path):
+            return FileResponse(raw_path, media_type="image/jpeg")
     return JSONResponse(status_code=404, content={"error": "Calibration image not found"})
 
 
@@ -1470,8 +1613,14 @@ def remove_incident_endpoint(incident_id: int):
 
 # ---------------------------------------------------------------------------
 # Vấn đề 12: Bộ lập lịch 3 chế độ (Rule-based T-5 & T-3 + Time-Warp Simulation)
+# + Virtual CCTV Video Feed (Phương án A — Xử lý hoàn toàn trên Server, bảo mật 100%)
 # ---------------------------------------------------------------------------
 import asyncio
+import contextvars
+import glob
+import math
+import threading
+import time
 from io import BytesIO
 
 SCHEDULER_STATE = {
@@ -1483,28 +1632,351 @@ SCHEDULER_STATE = {
     "last_triggered": None,
 }
 
+MANUAL_SCAN_COOLDOWN_SECONDS = max(1, int(os.environ.get("CINESIGHT_SCAN_COOLDOWN", "10")))
+USER_GLOBAL_SCAN_COOLDOWN_SECONDS = max(1, int(os.environ.get("CINESIGHT_USER_SCAN_COOLDOWN", "5")))
+_ROOM_MANUAL_SCAN_LAST_AT: dict[str, float] = {}
+_USER_MANUAL_SCAN_LAST_AT: dict[int, float] = {}
+_ROOM_SCAN_LOCK = threading.Lock()
+_AI_INFERENCE_LOCK = threading.Lock()
+_CURRENT_SCAN_ACTOR: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "cinesight_current_scan_actor",
+    default=None,
+)
+_VIDEO_EXTENSIONS = (".mp4", ".avi", ".mkv", ".mov")
+
+# Các khoảng thời gian (giây) ĐANG CHIẾU PHIM TỐI ĐÈN & KHÁN GIẢ NGỒI ỔN ĐỊNH cho video Virtual CCTV.
+# Loại bỏ hoàn toàn các đoạn bật đèn sáng, khách đứng dậy ra về, dọn rạp và lúc khách suất mới đang đi vào.
+# - cam.mp4 (Rạp 1, 01:07:24):
+#     * 00:00:00 -> 00:15:00 (0s..900s): Suất 1 đang chiếu phim tối đèn, khán giả ngồi ổn định
+#     * 00:15:00 -> 00:48:40 (BỎ): cuối phim tăng sáng, bật đèn, khách đi ra, phòng trống và lúc vào suất mới
+#     * 00:48:40 -> 01:07:20 (2920s..4040s): Suất 2 đang chiếu phim tối đèn, khán giả ngồi ổn định
+# - room3_cctv_30min.mp4 (Rạp 3, 30:52): toàn bộ 00:00:15 -> 00:30:40 đều tối đèn, ổn định 53-58 khách.
+VIRTUAL_CCTV_ACTIVE_SEGMENTS: dict[str, list[tuple[float, float]]] = {
+    "cam.mp4": [(0.0, 900.0), (2920.0, 4040.0)],
+    "room1_cctv.mp4": [(0.0, 900.0), (2920.0, 4040.0)],
+    "room3_cctv_30min.mp4": [(15.0, 1840.0)],
+}
+
+
+def _select_active_video_timestamp(video_path: str, duration_sec: float, now_epoch: Optional[float] = None) -> float:
+    """Chọn mốc thời gian theo Cách 1 (đồng hồ thời gian thực) nhưng CHỈ nằm trong các đoạn đang chiếu phim tối đèn."""
+    if duration_sec <= 2.0:
+        return 0.0
+    now_t = time.time() if now_epoch is None else float(now_epoch)
+    fname = os.path.basename(video_path).lower()
+    raw_segments = VIRTUAL_CCTV_ACTIVE_SEGMENTS.get(fname)
+
+    valid_segments: list[tuple[float, float]] = []
+    if raw_segments:
+        max_safe = max(0.0, duration_sec - 1.5)
+        for s_start, s_end in raw_segments:
+            a = max(0.0, min(float(s_start), max_safe))
+            b = max(0.0, min(float(s_end), max_safe))
+            if b - a >= 1.0:
+                valid_segments.append((a, b))
+
+    if not valid_segments:
+        safe_span = max(1.0, duration_sec - 1.5)
+        return now_t % safe_span
+
+    total_active = sum(b - a for a, b in valid_segments)
+    pos = now_t % total_active
+    acc = 0.0
+    for a, b in valid_segments:
+        span = b - a
+        if pos < acc + span:
+            return a + (pos - acc)
+        acc += span
+    return valid_segments[0][0]
+
+
+def _format_video_timestamp(seconds: Optional[float]) -> Optional[str]:
+    if seconds is None:
+        return None
+    total = max(0, int(round(seconds)))
+    hrs, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hrs > 0:
+        return f"{hrs:02d}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+def _is_stream_url(val: str) -> bool:
+    low = (val or "").strip().lower()
+    return low.startswith(("rtsp://", "rtsps://", "http://", "https://"))
+
+
+def _is_video_path(val: str) -> bool:
+    return (val or "").strip().lower().endswith(_VIDEO_EXTENSIONS)
+
+
+def _find_virtual_cctv_video(clean_room: str, base_dir: str) -> Optional[str]:
+    """Ánh xạ phòng chiếu tới video CCTV mẫu trên server:
+    - room3 (132 ghế): ưu tiên room3_cctv_30min.mp4 / room3*.mp4
+    - room1, room2, room4 (136 ghế): ưu tiên room1_cctv.mp4 / room1*.mp4 / video khác (không phải room3)
+    """
+    videos_dir = os.path.join(base_dir, "test_videos")
+    if not os.path.isdir(videos_dir):
+        return None
+
+    all_videos = sorted(
+        os.path.join(videos_dir, fname)
+        for fname in os.listdir(videos_dir)
+        if os.path.isfile(os.path.join(videos_dir, fname)) and _is_video_path(fname)
+    )
+    if not all_videos:
+        return None
+
+    if clean_room == "room3":
+        preferred = [
+            os.path.join(videos_dir, "room3_cctv_30min.mp4"),
+            os.path.join(videos_dir, "room3_cctv.mp4"),
+        ]
+        for p in preferred:
+            if os.path.isfile(p):
+                return p
+        for p in all_videos:
+            if os.path.basename(p).lower().startswith("room3"):
+                return p
+        return None
+
+    # room1, room2, room4 (và các phòng 136 ghế khác) dùng chung nguồn camera Rạp 1
+    preferred_r1 = [
+        os.path.join(videos_dir, "room1_cctv.mp4"),
+        os.path.join(videos_dir, "cam.mp4"),
+        os.path.join(videos_dir, f"{clean_room}_cctv.mp4"),
+    ]
+    for p in preferred_r1:
+        if os.path.isfile(p):
+            return p
+    for p in all_videos:
+        if os.path.basename(p).lower().startswith(("room1", clean_room)):
+            return p
+    for p in all_videos:
+        if not os.path.basename(p).lower().startswith("room3"):
+            return p
+    return None
+
+
+def _collect_room1_active_movie_frames(base_dir: str) -> list[tuple[float, str]]:
+    """Dự phòng khi chưa chép room1_cctv.mp4: đọc chuỗi 163 frame gốc của cam_edited
+    theo đúng trục thời gian (chỉ lấy 2 đoạn đang chiếu phim: <=265s hoặc >=425s)."""
+    pattern = os.path.join(base_dir, "datasets", "head_v2", "images", "*", "room1_cam_edited_*s.jpg")
+    parsed: list[tuple[float, str]] = []
+    for path in glob.glob(pattern):
+        m = re.search(r"_(\d+)s\.jpg$", os.path.basename(path), re.IGNORECASE)
+        if not m:
+            continue
+        sec = float(int(m.group(1)))
+        # Loại trừ đoạn bật đèn ra/vào giữa 2 suất (270s..420s)
+        if sec <= 265.0 or sec >= 425.0:
+            parsed.append((sec, path))
+    parsed.sort(key=lambda item: item[0])
+    return parsed
+
+
+def _resolve_room_camera_source(room_id: str) -> dict:
+    """Xác định nguồn camera cấp server cho phòng chiếu theo thứ tự ưu tiên:
+    1. Biến môi trường CINESIGHT_CAMERA_<ROOM> (RTSP thật hoặc đường dẫn video/ảnh)
+    2. Cột rooms.camera_source trong CSDL (RTSP thật hoặc đường dẫn video/ảnh)
+    3. Biến môi trường CINESIGHT_SNAPSHOT_<ROOM> (ghi đè snapshot kiểm thử)
+    4. Video Virtual CCTV trong ai_service/test_videos/ (room1/2/4 -> video Rạp 1; room3 -> video Rạp 3)
+    5. Chuỗi khung hình theo trục thời gian của Rạp 1 (dự phòng khi chưa chép room1_cctv.mp4)
+    6. Ảnh hiệu chuẩn phòng chiếu (fallback cuối cùng)
+    """
+    clean_room = str(room_id).replace("seats_config_", "").strip().lower()
+    base_dir = os.path.dirname(__file__)
+
+    def _classify_configured_source(raw_val: str) -> Optional[dict]:
+        val = (raw_val or "").strip()
+        if not val:
+            return None
+        if _is_stream_url(val):
+            return {"kind": "live_stream", "source": val}
+        candidates_abs = [
+            val,
+            os.path.join(base_dir, val),
+            os.path.join(base_dir, "test_videos", val),
+        ]
+        for path in candidates_abs:
+            if os.path.isfile(path):
+                if _is_video_path(path):
+                    return {"kind": "video_file", "source": path}
+                return {"kind": "static_image", "source": path}
+        return None
+
+    # 1. Env CINESIGHT_CAMERA_<ROOM>
+    env_cam = _classify_configured_source(os.environ.get(f"CINESIGHT_CAMERA_{clean_room.upper()}", ""))
+    if env_cam:
+        return env_cam
+
+    # 2. Database rooms.camera_source
+    try:
+        room_rec = get_room_by_id(clean_room)
+        if room_rec and room_rec.get("camera_source"):
+            db_cam = _classify_configured_source(str(room_rec["camera_source"]))
+            if db_cam:
+                return db_cam
+    except Exception:
+        pass
+
+    # 3. Env override CINESIGHT_SNAPSHOT_<ROOM>
+    env_snap = _classify_configured_source(os.environ.get(f"CINESIGHT_SNAPSHOT_{clean_room.upper()}", ""))
+    if env_snap:
+        return env_snap
+
+    # 4. Virtual CCTV video trong test_videos/
+    video_path = _find_virtual_cctv_video(clean_room, base_dir)
+    if video_path:
+        return {"kind": "video_file", "source": video_path}
+
+    # 5. Chuỗi frame gốc theo thời gian cho room1 / room2 / room4
+    if clean_room != "room3":
+        seq = _collect_room1_active_movie_frames(base_dir)
+        if seq:
+            return {"kind": "frame_sequence", "frames": seq, "step_sec": 3.5}
+
+    # 6. Ảnh tĩnh dự phòng
+    for fallback in (
+        os.path.join(base_dir, "calibration_images", f"{clean_room}.jpg"),
+        os.path.join(base_dir, "calibration_images", "room1.jpg"),
+    ):
+        if os.path.isfile(fallback):
+            return {"kind": "static_image", "source": fallback}
+
+    return {"kind": "none", "source": None}
+
 
 def _resolve_room_camera_snapshot(room_id: str) -> Optional[str]:
-    """Tìm tệp khung hình camera mẫu đại diện cho phòng chiếu để phục vụ chụp tự động T-5 / T-3."""
-    clean_room = str(room_id).replace("seats_config_", "").strip()
-    base_dir = os.path.dirname(__file__)
-    env_override = os.environ.get(f"CINESIGHT_SNAPSHOT_{clean_room.upper()}", "").strip()
-    if env_override and os.path.isfile(env_override):
-        return env_override
-
-    candidates = []
-    if clean_room == "room3":
-        candidates.append(os.path.join(base_dir, "calibration_images", "room3.jpg"))
-    else:
-        # Ưu tiên khung hình có khách thực tế cho room1/2/4 để demo đối soát trực quan
-        candidates.append(os.path.join(base_dir, "datasets", "head_v2", "images", "test", "room1_cam_edited_0456s.jpg"))
-        candidates.append(os.path.join(base_dir, "calibration_images", f"{clean_room}.jpg"))
-    candidates.append(os.path.join(base_dir, "calibration_images", "room1.jpg"))
-
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
+    """Hàm tương thích ngược trả về đường dẫn tệp đại diện nguồn camera của phòng chiếu."""
+    src = _resolve_room_camera_source(room_id)
+    if src["kind"] in ("video_file", "static_image", "live_stream"):
+        return src["source"]
+    if src["kind"] == "frame_sequence" and src.get("frames"):
+        return src["frames"][0][1]
     return None
+
+
+def _capture_room_frame(room_id: str) -> tuple[Optional[bytes], dict]:
+    """Trích xuất đúng 1 khung hình trực tiếp trên RAM server theo Cách 1 (đồng hồ thời gian thực).
+    Tuyệt đối không gửi hoặc lưu ảnh CCTV lên thiết bị nhân viên.
+    """
+    src = _resolve_room_camera_source(room_id)
+    kind = src.get("kind")
+
+    if kind == "live_stream":
+        url = src["source"]
+        cap = cv2.VideoCapture(url)
+        try:
+            if not cap.isOpened():
+                return None, {"error": f"Không thể kết nối luồng camera trực tiếp cho phòng {room_id}."}
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                return None, {"error": f"Không đọc được khung hình từ luồng camera phòng {room_id}."}
+            ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+            if not ok:
+                return None, {"error": "Không thể nén khung hình camera JPEG."}
+            return encoded.tobytes(), {
+                "camera_mode": "LIVE_RTSP",
+                "source_file": "live_stream",
+                "video_timestamp_sec": None,
+                "video_timestamp_label": "LIVE",
+                "video_duration_sec": None,
+            }
+        finally:
+            cap.release()
+
+    if kind == "video_file":
+        video_path = src["source"]
+        cap = cv2.VideoCapture(video_path)
+        try:
+            if not cap.isOpened():
+                return None, {"error": f"Không thể mở video Virtual CCTV: {os.path.basename(video_path)}"}
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            if fps <= 0.0:
+                fps = 25.0
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            duration_sec = (total_frames / fps) if total_frames > 0 else 0.0
+
+            # Cách 1: Giả lập luồng camera phát liên tục theo đồng hồ thời gian thực
+            # và CHỈ trích xuất trong các khoảng tối đèn đang chiếu phim (loại đoạn bật đèn / khách ra về)
+            target_sec = _select_active_video_timestamp(video_path, duration_sec)
+
+            cap.set(cv2.CAP_PROP_POS_MSEC, target_sec * 1000.0)
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                # Fallback seek theo số thứ tự frame nếu codec kén POS_MSEC
+                target_frame = min(max(0, int(target_sec * fps)), max(0, total_frames - 2))
+                cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+                ret, frame = cap.read()
+            if not ret or frame is None:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                ret, frame = cap.read()
+                target_sec = 0.0
+            if not ret or frame is None:
+                return None, {"error": f"Không thể đọc khung hình từ video {os.path.basename(video_path)}."}
+
+            ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+            if not ok:
+                return None, {"error": "Không thể nén khung hình JPEG từ video camera."}
+            return encoded.tobytes(), {
+                "camera_mode": "VIRTUAL_CCTV_VIDEO",
+                "source_file": os.path.basename(video_path),
+                "video_timestamp_sec": round(target_sec, 1),
+                "video_timestamp_label": _format_video_timestamp(target_sec),
+                "video_duration_sec": round(duration_sec, 1),
+            }
+        finally:
+            cap.release()
+
+    if kind == "frame_sequence":
+        frames = src["frames"]
+        step_sec = float(src.get("step_sec", 3.5))
+        idx = int(time.time() / step_sec) % len(frames)
+        frame_sec, frame_path = frames[idx]
+        with open(frame_path, "rb") as f:
+            img_bytes = f.read()
+        return img_bytes, {
+            "camera_mode": "VIRTUAL_CCTV_SEQUENCE",
+            "source_file": os.path.basename(frame_path),
+            "video_timestamp_sec": round(frame_sec, 1),
+            "video_timestamp_label": _format_video_timestamp(frame_sec),
+            "video_duration_sec": round(len(frames) * step_sec, 1),
+        }
+
+    if kind == "static_image":
+        img_path = src["source"]
+        with open(img_path, "rb") as f:
+            img_bytes = f.read()
+        return img_bytes, {
+            "camera_mode": "STATIC_FALLBACK",
+            "source_file": os.path.basename(img_path),
+            "video_timestamp_sec": None,
+            "video_timestamp_label": None,
+            "video_duration_sec": None,
+        }
+
+    return None, {"error": f"Không tìm thấy nguồn camera hoặc video mẫu cho phòng {room_id}."}
+
+
+def _get_room_scan_cooldown_remaining(clean_room: str) -> int:
+    with _ROOM_SCAN_LOCK:
+        last_at = _ROOM_MANUAL_SCAN_LAST_AT.get(clean_room)
+        if last_at is None:
+            return 0
+        rem = MANUAL_SCAN_COOLDOWN_SECONDS - (time.monotonic() - last_at)
+        return max(0, math.ceil(rem)) if rem > 0 else 0
+
+
+def _get_user_scan_cooldown_remaining(user_id: Optional[int]) -> int:
+    if user_id is None:
+        return 0
+    with _ROOM_SCAN_LOCK:
+        last_at = _USER_MANUAL_SCAN_LAST_AT.get(int(user_id))
+        if last_at is None:
+            return 0
+        rem = USER_GLOBAL_SCAN_COOLDOWN_SECONDS - (time.monotonic() - last_at)
+        return max(0, math.ceil(rem)) if rem > 0 else 0
 
 
 def _has_milestone_already_run(room_id: str, show_id: str, trigger_source: str) -> bool:
@@ -1522,12 +1994,13 @@ def _has_milestone_already_run(room_id: str, show_id: str, trigger_source: str) 
 
 
 async def _run_auto_snapshot_for_showtime(room_id: str, show_id: str, trigger_source: str, simulated_clock_iso: str = None) -> dict:
-    snap_path = _resolve_room_camera_snapshot(room_id)
-    if not snap_path:
-        return {"status": "error", "error": f"Không tìm thấy tệp snapshot camera cho phòng {room_id}."}
-    with open(snap_path, "rb") as f:
-        img_bytes = f.read()
-    upload = UploadFile(filename=os.path.basename(snap_path), file=BytesIO(img_bytes))
+    img_bytes, cam_meta = await asyncio.to_thread(_capture_room_frame, room_id)
+    if not img_bytes:
+        return {"status": "error", "error": cam_meta.get("error") or f"Không thể trích xuất khung hình camera cho phòng {room_id}."}
+    upload_name = str(cam_meta.get("source_file") or f"{room_id}_frame.jpg")
+    if not upload_name.lower().endswith((".jpg", ".jpeg", ".png")):
+        upload_name = f"{room_id}_cctv_frame.jpg"
+    upload = UploadFile(filename=upload_name, file=BytesIO(img_bytes))
     res = await analyze_cinema_room(
         image=upload,
         room_id=room_id,
@@ -1537,10 +2010,13 @@ async def _run_auto_snapshot_for_showtime(room_id: str, show_id: str, trigger_so
     )
     if isinstance(res, JSONResponse):
         return json.loads(res.body.decode("utf-8"))
+    res["camera_capture"] = cam_meta
     res["scheduler_simulation"] = {
         "trigger_source": trigger_source,
         "simulated_clock": simulated_clock_iso,
-        "snapshot_file": os.path.basename(snap_path),
+        "snapshot_file": cam_meta.get("source_file"),
+        "camera_mode": cam_meta.get("camera_mode"),
+        "video_timestamp_label": cam_meta.get("video_timestamp_label"),
     }
     SCHEDULER_STATE["last_triggered"] = {
         "room_id": room_id,
@@ -1682,6 +2158,173 @@ async def trigger_pre_show_endpoint(payload: PreShowTriggerPayload, request: Req
     return result
 
 
+class RoomScanNowPayload(BaseModel):
+    show_id: str
+
+
+@app.get("/api/v1/rooms/{room_id}/scan_status")
+def get_room_scan_status_endpoint(room_id: str, request: Request = None):
+    """Kiểm tra trạng thái nguồn camera ảo và thời gian chờ cooldown còn lại của phòng chiếu & nhân viên."""
+    user = _extract_bearer_user(request)
+    if not user:
+        return JSONResponse(
+            status_code=401,
+            content={"error": "Yêu cầu đăng nhập (thiếu hoặc hết hạn Bearer Token)."},
+        )
+    clean_room = str(room_id).replace("seats_config_", "").strip().lower()
+    src = _resolve_room_camera_source(clean_room)
+    source_name = None
+    if src.get("kind") == "live_stream":
+        source_name = "live_stream"
+    elif src.get("kind") in ("video_file", "static_image") and src.get("source"):
+        source_name = os.path.basename(str(src["source"]))
+    elif src.get("kind") == "frame_sequence":
+        source_name = f"room1_cam_edited ({len(src.get('frames') or [])} frames)"
+
+    room_rem = _get_room_scan_cooldown_remaining(clean_room)
+    user_rem = _get_user_scan_cooldown_remaining(user.get("id"))
+    return {
+        "status": "success",
+        "room_id": clean_room,
+        "camera_kind": src.get("kind"),
+        "source_file": source_name,
+        "cooldown_seconds": MANUAL_SCAN_COOLDOWN_SECONDS,
+        "global_cooldown_seconds": USER_GLOBAL_SCAN_COOLDOWN_SECONDS,
+        "cooldown_remaining_seconds": room_rem,
+        "user_cooldown_remaining_seconds": user_rem,
+        "effective_cooldown_remaining_seconds": max(room_rem, user_rem),
+    }
+
+
+@app.post("/api/v1/rooms/{room_id}/scan_now")
+async def trigger_room_scan_now_endpoint(room_id: str, payload: RoomScanNowPayload, request: Request = None):
+    """Kích hoạt quét AI trực tiếp từ ứng dụng nhân viên (Phương án A — Server-side Virtual CCTV).
+    - Yêu cầu Bearer Token hợp lệ (nhân viên soát vé hoặc quản lý).
+    - Server tự cắt 1 khung hình từ luồng camera / video CCTV của phòng ngay trên RAM (KHÔNG truyền ảnh về điện thoại).
+    - Áp dụng cooldown 2 lớp chống spam: 10s/phòng + 5s toàn cục/nhân viên (trả HTTP 429 kèm retry_after_seconds).
+    - Lưu nguồn kích hoạt STAFF_MOBILE_MANUAL + thông tin nhân viên để hiển thị 'Kết quả của bạn' trên mục Cảnh báo.
+    """
+    user = _extract_bearer_user(request)
+    if not user:
+        return JSONResponse(
+            status_code=401,
+            content={"error": "Yêu cầu đăng nhập (thiếu hoặc hết hạn Bearer Token)."},
+        )
+
+    if model is None:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "Mô hình AI (YOLO) chưa sẵn sàng. Không thể quét lúc này."},
+        )
+
+    clean_room = str(room_id).replace("seats_config_", "").strip().lower()
+    clean_show = str(payload.show_id or "").strip()
+    if not clean_show or not showtime_exists(clean_room, clean_show):
+        return JSONResponse(
+            status_code=404,
+            content={"error": f"Suất chiếu '{clean_show}' tại phòng '{clean_room}' không tồn tại trong lịch chiếu."},
+        )
+
+    user_id = int(user["id"]) if user.get("id") is not None else None
+    user_display = user.get("name") or user.get("username")
+
+    # Kiểm tra & đặt chỗ cooldown 2 lớp nguyên tử (thread-safe): 10s theo phòng & 5s toàn cục theo nhân viên
+    now_mono = time.monotonic()
+    with _ROOM_SCAN_LOCK:
+        prev_room_at = _ROOM_MANUAL_SCAN_LAST_AT.get(clean_room)
+        if prev_room_at is not None:
+            elapsed_room = now_mono - prev_room_at
+            if elapsed_room < MANUAL_SCAN_COOLDOWN_SECONDS:
+                retry_after = max(1, math.ceil(MANUAL_SCAN_COOLDOWN_SECONDS - elapsed_room))
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "status": "cooldown",
+                        "cooldown_scope": "room",
+                        "error": f"Phòng này vừa được quét AI. Vui lòng chờ {retry_after} giây nữa.",
+                        "retry_after_seconds": retry_after,
+                        "cooldown_seconds": MANUAL_SCAN_COOLDOWN_SECONDS,
+                        "global_cooldown_seconds": USER_GLOBAL_SCAN_COOLDOWN_SECONDS,
+                    },
+                )
+        if user_id is not None:
+            prev_user_at = _USER_MANUAL_SCAN_LAST_AT.get(user_id)
+            if prev_user_at is not None:
+                elapsed_user = now_mono - prev_user_at
+                if elapsed_user < USER_GLOBAL_SCAN_COOLDOWN_SECONDS:
+                    retry_after = max(1, math.ceil(USER_GLOBAL_SCAN_COOLDOWN_SECONDS - elapsed_user))
+                    return JSONResponse(
+                        status_code=429,
+                        content={
+                            "status": "cooldown",
+                            "cooldown_scope": "user",
+                            "error": f"Bạn vừa quét AI ở phòng khác. Vui lòng chờ {retry_after} giây nữa để tránh quá tải máy chủ.",
+                            "retry_after_seconds": retry_after,
+                            "cooldown_seconds": MANUAL_SCAN_COOLDOWN_SECONDS,
+                            "global_cooldown_seconds": USER_GLOBAL_SCAN_COOLDOWN_SECONDS,
+                        },
+                    )
+        _ROOM_MANUAL_SCAN_LAST_AT[clean_room] = now_mono
+        if user_id is not None:
+            _USER_MANUAL_SCAN_LAST_AT[user_id] = now_mono
+
+    def _rollback_reservation():
+        with _ROOM_SCAN_LOCK:
+            if _ROOM_MANUAL_SCAN_LAST_AT.get(clean_room) == now_mono:
+                _ROOM_MANUAL_SCAN_LAST_AT.pop(clean_room, None)
+            if user_id is not None and _USER_MANUAL_SCAN_LAST_AT.get(user_id) == now_mono:
+                _USER_MANUAL_SCAN_LAST_AT.pop(user_id, None)
+
+    try:
+        img_bytes, cam_meta = await asyncio.to_thread(_capture_room_frame, clean_room)
+        if not img_bytes:
+            _rollback_reservation()
+            return JSONResponse(
+                status_code=503,
+                content={"error": cam_meta.get("error") or f"Không lấy được khung hình camera cho phòng '{clean_room}'."},
+            )
+
+        upload_name = str(cam_meta.get("source_file") or f"{clean_room}_cctv.jpg")
+        if not upload_name.lower().endswith((".jpg", ".jpeg", ".png")):
+            upload_name = f"{clean_room}_cctv_frame.jpg"
+        upload = UploadFile(filename=upload_name, file=BytesIO(img_bytes))
+
+        actor_token = _CURRENT_SCAN_ACTOR.set({"id": user_id, "name": user_display})
+        try:
+            res = await analyze_cinema_room(
+                image=upload,
+                room_id=clean_room,
+                show_id=clean_show,
+                trigger_source="STAFF_MOBILE_MANUAL",
+                request=None,
+            )
+        finally:
+            _CURRENT_SCAN_ACTOR.reset(actor_token)
+
+        if isinstance(res, JSONResponse):
+            if res.status_code >= 400:
+                _rollback_reservation()
+            return res
+
+        # Cập nhật mốc hoàn tất để đếm ngược trọn vẹn sau khi phiên AI vừa chạy xong
+        done_mono = time.monotonic()
+        with _ROOM_SCAN_LOCK:
+            _ROOM_MANUAL_SCAN_LAST_AT[clean_room] = done_mono
+            if user_id is not None:
+                _USER_MANUAL_SCAN_LAST_AT[user_id] = done_mono
+
+        res["camera_capture"] = cam_meta
+        res["cooldown_seconds"] = MANUAL_SCAN_COOLDOWN_SECONDS
+        res["global_cooldown_seconds"] = USER_GLOBAL_SCAN_COOLDOWN_SECONDS
+        res["next_scan_available_in"] = MANUAL_SCAN_COOLDOWN_SECONDS
+        res["scanned_by"] = user_display
+        res["scanned_by_id"] = user_id
+        return res
+    except Exception as e:
+        _rollback_reservation()
+        return JSONResponse(status_code=500, content={"error": f"Lỗi khi quét AI phòng chiếu: {e}"})
+
+
 @app.get("/api/v1/scheduler/status")
 def get_scheduler_status_endpoint():
     from database import get_inference_logs
@@ -1695,18 +2338,30 @@ print("[INFO] Đang tải mô hình YOLO...")
 try:
     default_model_path = os.path.join(os.path.dirname(__file__), "models", "best_head_v2.pt")
     model_path = os.environ.get("CINESIGHT_MODEL", default_model_path)
-    MODEL_CONF = float(os.environ.get("CINESIGHT_CONF", "0.24"))
+    MODEL_CONF = float(os.environ.get("CINESIGHT_CONF", "0.20"))
     MODEL_IMGSZ = int(os.environ.get("CINESIGHT_IMGSZ", "800"))
+    MODEL_FLIP_WBF = os.environ.get("CINESIGHT_FLIP_WBF", "1").strip() not in ("0", "false", "False")
     model = YOLO(model_path)
-    print(f"[OK] Tải mô hình thành công: {model_path} (conf={MODEL_CONF}, imgsz={MODEL_IMGSZ})")
+    print(f"[OK] Tải mô hình thành công: {model_path} (conf={MODEL_CONF}, imgsz={MODEL_IMGSZ}, flip_wbf={MODEL_FLIP_WBF})")
 except Exception as e:
     print(f"[LỖI] Không thể tải mô hình YOLO: {e}")
     model = None
-    MODEL_CONF = 0.24
+    MODEL_CONF = 0.20
     MODEL_IMGSZ = 800
+    MODEL_FLIP_WBF = True
 
 try:
-    bag_verifier = HeadVsBagVerifier()
+    default_verifier_path = os.path.join(os.path.dirname(__file__), "models", "head_vs_bag_verifier_v3.pt")
+    if not os.path.isfile(default_verifier_path):
+        default_verifier_path = os.path.join(os.path.dirname(__file__), "models", "head_vs_bag_verifier.pt")
+    verifier_path = os.environ.get("CINESIGHT_VERIFIER_MODEL", default_verifier_path)
+    verifier_prob_thr = float(os.environ.get("CINESIGHT_VERIFIER_THRESH", "0.215"))
+    verifier_bypass = float(os.environ.get("CINESIGHT_VERIFIER_BYPASS", "0.71"))
+    bag_verifier = HeadVsBagVerifier(
+        weights_path=verifier_path,
+        prob_thresh=verifier_prob_thr,
+        high_conf_bypass=verifier_bypass,
+    )
 except Exception as e:
     print(f"[CẢNH BÁO] Không khởi tạo được HeadVsBagVerifier: {e}")
     bag_verifier = None
@@ -1732,11 +2387,16 @@ MOBILE_APK_PATH = os.path.abspath(
 @app.get("/CineSight.apk", include_in_schema=False)
 @app.get("/download-apk", include_in_schema=False)
 def download_latest_apk():
-    if os.path.isfile(MOBILE_APK_PATH):
+    root_apk_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "CineSight.apk"))
+    apk_target = MOBILE_APK_PATH if os.path.isfile(MOBILE_APK_PATH) else (
+        root_apk_path if os.path.isfile(root_apk_path) else None
+    )
+    if apk_target:
         return FileResponse(
-            MOBILE_APK_PATH,
+            apk_target,
             media_type="application/vnd.android.package-archive",
-            filename="CineSight-v2.4.1.apk",
+            filename="CineSight-v2.5.1.apk",
+            headers=NO_CACHE_HTML_HEADERS,
         )
     return JSONResponse(
         status_code=404,
@@ -1781,8 +2441,18 @@ def serve_seat_calibrator_124():
         os.path.join(os.path.dirname(__file__), '..', 'tools', 'seat_calibrator_rooms_124.html')
     )
     if os.path.isfile(tool_path):
-        return FileResponse(tool_path, media_type='text/html')
+        return FileResponse(tool_path, media_type='text/html', headers=NO_CACHE_HTML_HEADERS)
     return JSONResponse(status_code=404, content={'error': 'Seat calibrator tool not found'})
+
+
+@app.get('/qr-generator', include_in_schema=False)
+def serve_qr_generator():
+    tool_path = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), '..', 'tools', 'qr_generator.html')
+    )
+    if os.path.isfile(tool_path):
+        return FileResponse(tool_path, media_type='text/html', headers=NO_CACHE_HTML_HEADERS)
+    return JSONResponse(status_code=404, content={'error': 'QR generator tool not found'})
 
 
 # ---------------------------------------------------------------------------
@@ -1802,9 +2472,11 @@ if os.path.isdir(os.path.join(WEB_ADMIN_DIST, 'assets')):
                 candidate_mobile = os.path.abspath(os.path.join(MOBILE_WEB_BUILD_DIR, sub_path))
                 if sub_path and candidate_mobile.startswith(MOBILE_WEB_BUILD_DIR + os.sep) and os.path.isfile(candidate_mobile):
                     return FileResponse(candidate_mobile)
-                return FileResponse(os.path.join(MOBILE_WEB_BUILD_DIR, 'index.html'))
+                return FileResponse(os.path.join(MOBILE_WEB_BUILD_DIR, 'index.html'), headers=NO_CACHE_HTML_HEADERS)
             return JSONResponse(status_code=404, content={'error': 'Mobile web build not found'})
         candidate = os.path.abspath(os.path.join(WEB_ADMIN_DIST, full_path))
         if full_path and candidate.startswith(WEB_ADMIN_DIST + os.sep) and os.path.isfile(candidate):
+            if candidate.lower().endswith('.html'):
+                return FileResponse(candidate, headers=NO_CACHE_HTML_HEADERS)
             return FileResponse(candidate)
-        return FileResponse(os.path.join(WEB_ADMIN_DIST, 'index.html'))
+        return FileResponse(os.path.join(WEB_ADMIN_DIST, 'index.html'), headers=NO_CACHE_HTML_HEADERS)

@@ -126,21 +126,21 @@ def suppress_bag_overlapping_heads(head_boxes, bag_boxes, iou_thresh: float = 0.
     return kept
 
 
-def process_ai_detections(detected_heads, seats_config, img=None):
+def process_ai_detections(detected_heads, seats_config, img=None, return_details: bool = False):
     """
     Ánh xạ tọa độ đầu người (từ YOLO 2 lớp, đã lọc class 1 'bag' ở tầng mô hình) vào mã ghế cụ thể.
     - Hỗ trợ đầu vào (cx, cy, conf, box_w, box_h) hoặc (cx, cy) tương thích ngược.
     - Lọc khử trùng khoảng cách phối cảnh (Perspective Distance Suppression) theo độ tự tin giảm dần.
     - Không sử dụng luật cắt cứng theo chiều cao đệm ghế hay in_std để bảo toàn 100% Recall cho
       trẻ em ngồi thấp, người đầu hói/tóc bạc và khách cúi đầu.
-    - Lọc vùng ghế (ROI Filter) với dung sai viền <= 8px (chỉ yêu cầu conf >= 0.30 để không làm rơi
-      khách ngả đầu sát mép ghế, đồng thời vẫn chặn người đi trên cầu thang/lối đi).
-    - Phục hồi ranh giới cặp đôi ngồi sát cùng hàng: nếu 2 đầu tách biệt theo phương ngang
-      (>= 0.45 * max_w) rơi vào cùng 1 đa giác ghế, tự động khôi phục ghế trống kề sát đúng hướng
-      trong cùng hàng (bán kính <= 16px) mà không đẩy tràn đối với box trùng của cùng 1 người.
+    - Lọc vùng ghế (ROI Filter) với dung sai viền <= 10px để giữ khách ngả đầu sát
+      mép ghế, đồng thời vẫn chặn người đi trên cầu thang/lối đi.
+    - Phục hồi ghế kề khi hai đầu rơi vào cùng đa giác. Ghế đầu và cuối hàng
+      dùng cùng dung sai viền như lần gán đầu tiên.
+    - Khi return_details=True, trả về (set_B, seat_boxes_1920) phục vụ vẽ khung nổi bật vi phạm trên ảnh.
     """
     if not detected_heads or not seats_config:
-        return set()
+        return (set(), {}) if return_details else set()
 
     # Chuẩn hóa đầu vào: (cx, cy, conf, box_w, box_h)
     normalized_heads = []
@@ -164,17 +164,22 @@ def process_ai_detections(detected_heads, seats_config, img=None):
     # Sắp xếp giảm dần theo độ tự tin (conf) để ưu tiên giữ khung nhận diện chuẩn nhất
     normalized_heads.sort(key=lambda p: (-p[2], p[1], p[0]))
 
-    # Bộ lọc khử trùng khoảng cách phối cảnh (Perspective Distance Suppression)
+    # Bộ lọc khử trùng khoảng cách phối cảnh thích nghi theo vùng xa/gần (Adaptive Perspective Suppression):
+    # - Hàng gần/trung tâm (cy >= 260): giữ ngưỡng chặt (0.48*w, 0.58*h) để khử khung kép trên vai/áo khoác.
+    # - Hàng xa nén phối cảnh (cy < 260: các hàng I, J, K, L của Rạp 1, 2, 4 chỉ cách nhau 22-30px):
+    #   thu gọn về (0.36*w, 0.36*h) để không xóa nhầm khách ngồi sát ngay hàng trước/sau.
     filtered_heads = []
     for cand in normalized_heads:
         cx1, cy1, conf1, bw1, bh1 = cand
         is_duplicate = False
+        kx_ratio = 0.36 if cy1 < 260.0 else 0.48
+        ky_ratio = 0.36 if cy1 < 260.0 else 0.58
         for kept in filtered_heads:
             cx2, cy2, conf2, bw2, bh2 = kept
             max_w = max(bw1, bw2)
             max_h = max(bh1, bh2)
             if max_w > 0.0 and max_h > 0.0:
-                if abs(cx1 - cx2) < 0.48 * max_w and abs(cy1 - cy2) < 0.60 * max_h:
+                if abs(cx1 - cx2) < kx_ratio * max_w and abs(cy1 - cy2) < ky_ratio * max_h:
                     is_duplicate = True
                     break
             else:
@@ -184,22 +189,56 @@ def process_ai_detections(detected_heads, seats_config, img=None):
         if not is_duplicate:
             filtered_heads.append(cand)
 
-    # Tiền tính tọa độ đa giác & tâm ngang từng ghế để tăng tốc và hỗ trợ phục hồi ranh giới cùng hàng
+    # Tiền tính tọa độ đa giác, tâm ghế, biên ngang và chỉ số hàng/cột để giải va chạm 2 chiều khi đông khách
     poly_cache = {}
-    center_x_cache = {}
+    center_cache = {}
+    bounds_cache = {}
+    row_col_cache = {}
+    row_max_col = {}
     for sname, polygon in seats_config.items():
         pnp = np.array(polygon, np.int32)
         poly_cache[sname] = pnp
-        center_x_cache[sname] = float(pnp[:, 0].mean())
+        center_cache[sname] = (float(pnp[:, 0].mean()), float(pnp[:, 1].mean()))
+        bounds_cache[sname] = (float(pnp[:, 0].min()), float(pnp[:, 0].max()), float(pnp[:, 1].min()), float(pnp[:, 1].max()))
+        m = re.match(r"([A-Z]+)(\d+)", sname)
+        r_let = m.group(1) if m else sname[:1]
+        c_num = int(m.group(2)) if m else 1
+        row_col_cache[sname] = (r_let, c_num)
+        row_max_col[r_let] = max(row_max_col.get(r_let, 1), c_num)
+
+    edge_tolerance = 10.0  # Pixel trên hệ tọa độ sơ đồ ghế 1920×1080.
+    collision_tolerance = 25.0
+
+    def _poly_score(sname: str, hx: float, hy: float, bw: float) -> float:
+        xmin, xmax, _, _ = bounds_cache[sname]
+        r_let, c_num = row_col_cache[sname]
+        # Chặn người đi bộ trên cầu thang hai bên biên ngoài tay vịn ghế đầu/cuối hàng
+        if c_num == 1 and hx < xmin - edge_tolerance:
+            return -9999.0
+        if c_num == row_max_col[r_let] and hx > xmax + edge_tolerance:
+            return -9999.0
+        pnp = poly_cache[sname]
+        best_d = -9999.0
+        for py in (hy, hy + 6.0, hy + 12.0, hy + 18.0, hy - 4.0):
+            d = cv2.pointPolygonTest(pnp, (hx, py), True)
+            if d > best_d:
+                best_d = d
+        if best_d < 0.0 and bw > 0.0:
+            for dx in (0.08 * bw, -0.08 * bw):
+                d = cv2.pointPolygonTest(pnp, (hx + dx, hy + 6.0), True)
+                if d > best_d:
+                    best_d = d
+        return best_d
 
     set_B = set()
-    seat_winners = {}  # seat_name -> (hx, hy, bw, bh)
+    seat_winners = {}  # seat_name -> (hx, hy, bw, bh, conf)
 
     for hx, hy, conf, bw, bh in filtered_heads:
         matched_seat = None
 
-        # Bước 1: Kiểm tra điểm neo nằm lọt bên trong đa giác ghế (hoặc dời xuống phần đệm ghế)
-        for check_y in (hy + 10.0, hy + 18.0, hy, hy + 5.0):
+        # Bước 1: Ưu tiên kiểm tra đúng điểm neo cổ/vai (hx, hy) trước để tránh đẩy nhầm khách cúi đầu
+        # (như ghế D11, D04) nhảy qua khe hàng xuống ghế hàng dưới, sau đó mới dời xuống đệm ghế cho người ngồi cao.
+        for check_y in (hy, hy + 6.0, hy + 12.0, hy + 18.0, hy - 4.0):
             for seat_name, poly_np in poly_cache.items():
                 is_inside = cv2.pointPolygonTest(poly_np, (hx, check_y), False)
                 if is_inside >= 0:
@@ -208,52 +247,111 @@ def process_ai_detections(detected_heads, seats_config, img=None):
             if matched_seat:
                 break
 
-        # Bước 2: Bù dung sai nhỏ (<= 8px) nếu khách nghiêng đầu sát tay vịn/viền đa giác ghế
-        if not matched_seat and conf >= 0.30:
+        # Bước 2: Bù dung sai viền (<= 10px) cho khách ngồi ghế biên (C01, G01, D11) nghiêng đầu sát tay vịn.
+        if not matched_seat and conf >= 0.18:
             best_dist = -9999.0
-            best_seat = None
-            probe_x_offsets = (0.0, 0.05 * bw, -0.05 * bw) if bw > 0.0 else (0.0,)
-            for seat_name, poly_np in poly_cache.items():
+            for seat_name in poly_cache:
                 if seat_name in set_B:
                     continue
-                for dx in probe_x_offsets:
-                    d = cv2.pointPolygonTest(poly_np, (hx + dx, hy + 10.0), True)
-                    if d >= -8.0 and d > best_dist:
-                        best_dist = d
-                        best_seat = seat_name
-            if best_seat:
-                matched_seat = best_seat
+                d = _poly_score(seat_name, hx, hy, bw)
+                if d >= -edge_tolerance and d > best_dist:
+                    best_dist = d
+                    matched_seat = seat_name
 
-        # Bước 3: Mỗi đa giác ghế chứa tối đa 1 người; nếu 2 đầu tách biệt rõ theo phương ngang
-        # (cặp đôi ngồi sát đầu ở biên ghế như G01/G02), khôi phục ghế trống kề sát đúng hướng trong cùng hàng.
+        # Bước 3: Giải va chạm đa giác 2 chiều (cùng hàng ngang HOẶC kề sát hàng trước/sau G<->H, I<->J, K<->L)
+        # có xét hoán vị đổi chỗ (direct vs swap) để không làm rơi 1-2 người khi phòng đông khách.
         if matched_seat:
             if matched_seat not in set_B:
                 set_B.add(matched_seat)
-                seat_winners[matched_seat] = (hx, hy, bw, bh)
-            elif bw > 0.0 and conf >= 0.32 and matched_seat in seat_winners:
-                w_hx, w_hy, w_bw, w_bh = seat_winners[matched_seat]
+                seat_winners[matched_seat] = (hx, hy, bw, bh, conf)
+            elif bw > 0.0 and conf >= 0.30 and matched_seat in seat_winners:
+                w_hx, w_hy, w_bw, w_bh, w_conf = seat_winners[matched_seat]
                 sep_x = hx - w_hx
-                if abs(sep_x) >= 0.45 * max(bw, w_bw):
-                    row_prefix = re.match(r"([A-Z]+)", matched_seat).group(1)
-                    best_adj_dist = -9999.0
-                    best_adj_seat = None
-                    for seat_name, poly_np in poly_cache.items():
-                        if seat_name in set_B or not seat_name.startswith(row_prefix):
-                            continue
-                        # Chỉ xét ghế trống nằm đúng phía nghiêng của đầu thứ 2
-                        if sep_x < 0 and center_x_cache[seat_name] >= w_hx:
-                            continue
-                        if sep_x > 0 and center_x_cache[seat_name] <= w_hx:
-                            continue
-                        d = cv2.pointPolygonTest(poly_np, (hx, hy + 10.0), True)
-                        if d >= -16.0 and d > best_adj_dist:
-                            best_adj_dist = d
-                            best_adj_seat = seat_name
-                    if best_adj_seat:
-                        set_B.add(best_adj_seat)
-                        seat_winners[best_adj_seat] = (hx, hy, bw, bh)
+                sep_y = hy - w_hy
+                max_w = max(bw, w_bw, 16.0)
+                max_h = max(bh, w_bh, 16.0)
+                distinct_horiz = abs(sep_x) >= 0.44 * max_w
+                distinct_vert = (conf >= 0.38 and w_conf >= 0.38 and abs(sep_y) >= 0.44 * max_h)
 
-    return set_B
+                if distinct_horiz or distinct_vert:
+                    m_row, _ = row_col_cache[matched_seat]
+                    m_ord = ord(m_row[0])
+                    cx_m, cy_m = center_cache[matched_seat]
+                    best_gain = -9999.0
+                    best_plan = None
+
+                    for cand_seat in poly_cache:
+                        if cand_seat in set_B:
+                            continue
+                        c_row, _ = row_col_cache[cand_seat]
+                        row_diff = abs(ord(c_row[0]) - m_ord)
+                        if row_diff > 1:
+                            continue
+                        if row_diff == 0 and not distinct_horiz:
+                            continue
+                        if row_diff == 1 and not distinct_vert:
+                            continue
+                        cx_s, cy_s = center_cache[cand_seat]
+                        if abs(cx_s - cx_m) > 95.0 or abs(cy_s - cy_m) > 85.0:
+                            continue
+
+                        xmin_c, xmax_c, _, _ = bounds_cache[cand_seat]
+                        w_cand = max(20.0, xmax_c - xmin_c)
+                        dir_ok_new = (sep_x * (cx_s - cx_m) > 0) if row_diff == 0 else (sep_y * (cy_s - cy_m) > 0)
+                        dir_ok_win = ((-sep_x) * (cx_s - cx_m) > 0) if row_diff == 0 else ((-sep_y) * (cy_s - cy_m) > 0)
+
+                        def _can_spill_to_neighbor(px: float, py: float, pbw: float, d_cand: float) -> bool:
+                            ov_x = min(px + 0.5 * pbw, xmax_c) - max(px - 0.5 * pbw, xmin_c)
+                            if row_diff == 1:
+                                return d_cand >= -collision_tolerance and ov_x >= 0.25 * min(max(pbw, 12.0), w_cand)
+                            if py < 115.0:
+                                return d_cand >= -20.0
+                            return ov_x >= 2.0 and d_cand >= -0.30 * w_cand
+
+                        if dir_ok_new:
+                            d_new = _poly_score(cand_seat, hx, hy, bw)
+                            if _can_spill_to_neighbor(hx, hy, bw, d_new):
+                                sc = d_new + _poly_score(matched_seat, w_hx, w_hy, w_bw)
+                                if sc > best_gain:
+                                    best_gain, best_plan = sc, ("direct", cand_seat, d_new)
+
+                        if dir_ok_win:
+                            d_win = _poly_score(cand_seat, w_hx, w_hy, w_bw)
+                            if _can_spill_to_neighbor(w_hx, w_hy, w_bw, d_win):
+                                sc = d_win + _poly_score(matched_seat, hx, hy, bw)
+                                if sc > best_gain:
+                                    best_gain, best_plan = sc, ("swap", cand_seat, d_win)
+
+                    if best_plan is not None:
+                        mode, adj_seat, distance = best_plan
+                        row, col = row_col_cache[adj_seat]
+                        is_edge_seat = col == 1 or col == row_max_col[row]
+                        # Xếp hạng trước để việc loại ghế biên không đẩy khung sang ghế khác.
+                        if is_edge_seat and distance < -edge_tolerance:
+                            continue
+                        set_B.add(adj_seat)
+                        if mode == "direct":
+                            seat_winners[adj_seat] = (hx, hy, bw, bh, conf)
+                        else:
+                            seat_winners[adj_seat] = (w_hx, w_hy, w_bw, w_bh, w_conf)
+                            seat_winners[matched_seat] = (hx, hy, bw, bh, conf)
+
+    if not return_details:
+        return set_B
+
+    seat_boxes = {}
+    for sname, (hx, hy, bw, bh, conf) in seat_winners.items():
+        if bw > 0.0 and bh > 0.0:
+            x1 = max(0.0, hx - bw / 2.0)
+            x2 = min(1920.0, hx + bw / 2.0)
+            y1 = max(0.0, hy - 0.78 * bh)
+            y2 = min(1080.0, hy + 0.22 * bh)
+        else:
+            pts = poly_cache[sname]
+            x1, y1 = float(pts[:, 0].min()), float(pts[:, 1].min())
+            x2, y2 = float(pts[:, 0].max()), float(pts[:, 1].max())
+        seat_boxes[sname] = [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1), round(conf, 3)]
+    return set_B, seat_boxes
 
 def generate_alerts(set_A: set, set_B: set, room_id: str, total_seats: int, total_detected_people: int = None, capacity_threshold: int = 0):
     """Sinh cảnh báo chênh lệch cho 1 phòng chiếu cụ thể, kèm suy luận tự ý nâng hạng ghế VIP (VIP Seat Hopping)."""

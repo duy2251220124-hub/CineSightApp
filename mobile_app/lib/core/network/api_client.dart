@@ -90,9 +90,75 @@ class ApiClient {
   static String? authToken;
   static String? lastLoginError;
 
+  /// Theo dõi thời gian đếm ngược (cooldown) quét AI theo từng phòng chiếu & toàn cục trên toàn app
+  static final Map<String, DateTime> _roomScanCooldownUntil = {};
+  static DateTime? _globalScanCooldownUntil;
+  static const int defaultScanCooldownSeconds = 10;
+  static const int defaultGlobalScanCooldownSeconds = 5;
+
+  /// Lưu kết quả phiên quét AI thủ công gần nhất của nhân viên hiện tại (kể cả khi 0 vi phạm)
+  static Map<String, dynamic>? lastManualScanSummary;
+
+  static int getRemainingScanCooldownSeconds(String roomId) {
+    final key = normalizeRoomId(roomId);
+    final until = _roomScanCooldownUntil[key];
+    if (until == null) return 0;
+    final diffMs = until.difference(DateTime.now()).inMilliseconds;
+    if (diffMs <= 0) {
+      _roomScanCooldownUntil.remove(key);
+      return 0;
+    }
+    return (diffMs / 1000).ceil();
+  }
+
+  static int getRemainingGlobalScanCooldownSeconds() {
+    final until = _globalScanCooldownUntil;
+    if (until == null) return 0;
+    final diffMs = until.difference(DateTime.now()).inMilliseconds;
+    if (diffMs <= 0) {
+      _globalScanCooldownUntil = null;
+      return 0;
+    }
+    return (diffMs / 1000).ceil();
+  }
+
+  static int getEffectiveScanCooldownSeconds(String roomId) {
+    final roomRem = getRemainingScanCooldownSeconds(roomId);
+    final globalRem = getRemainingGlobalScanCooldownSeconds();
+    return roomRem > globalRem ? roomRem : globalRem;
+  }
+
+  static void setRoomScanCooldown(String roomId, int seconds) {
+    final key = normalizeRoomId(roomId);
+    if (seconds <= 0) {
+      _roomScanCooldownUntil.remove(key);
+    } else {
+      _roomScanCooldownUntil[key] =
+          DateTime.now().add(Duration(seconds: seconds));
+    }
+  }
+
+  static void setGlobalScanCooldown(int seconds) {
+    if (seconds <= 0) {
+      _globalScanCooldownUntil = null;
+    } else {
+      _globalScanCooldownUntil =
+          DateTime.now().add(Duration(seconds: seconds));
+    }
+  }
+
+  static void dismissLastManualScanSummary() {
+    if (lastManualScanSummary != null) {
+      lastManualScanSummary!['dismissed'] = true;
+    }
+  }
+
   static void logout() {
     currentUser = null;
     authToken = null;
+    _roomScanCooldownUntil.clear();
+    _globalScanCooldownUntil = null;
+    lastManualScanSummary = null;
     _dio.options.headers.remove('Authorization');
   }
 
@@ -671,6 +737,142 @@ class ApiClient {
     } catch (e) {
       debugPrint('[NETWORK] Lỗi clearResolvedIncidents: $e');
       return false;
+    }
+  }
+
+  /// Đồng bộ trạng thái cooldown hiện tại từ Server cho phòng chiếu
+  static Future<void> syncRoomScanStatus(String roomId) async {
+    final cleanRoom = normalizeRoomId(roomId);
+    if (cleanRoom.isEmpty) return;
+    try {
+      final response = await _dio.get('/api/v1/rooms/$cleanRoom/scan_status');
+      if (response.statusCode == 200 &&
+          response.data is Map &&
+          response.data['status'] == 'success') {
+        final roomRem =
+            (response.data['cooldown_remaining_seconds'] as num?)?.toInt() ?? 0;
+        final userRem =
+            (response.data['user_cooldown_remaining_seconds'] as num?)
+                ?.toInt() ??
+            0;
+        if (roomRem > getRemainingScanCooldownSeconds(cleanRoom)) {
+          setRoomScanCooldown(cleanRoom, roomRem);
+        }
+        if (userRem > getRemainingGlobalScanCooldownSeconds()) {
+          setGlobalScanCooldown(userRem);
+        }
+      }
+    } catch (_) {
+      // Bỏ qua lỗi mạng nhẹ khi kiểm tra trạng thái nền
+    }
+  }
+
+  /// Kích hoạt quét AI trực tiếp từ camera phòng chiếu trên Server (không truyền ảnh khách về điện thoại)
+  static Future<Map<String, dynamic>> triggerRoomAiScan(
+    String roomId,
+    String showId,
+  ) async {
+    final cleanRoom = normalizeRoomId(roomId);
+    final cleanShow = showId.trim();
+    if (cleanRoom.isEmpty || cleanShow.isEmpty) {
+      return {
+        'success': false,
+        'isCooldown': false,
+        'error': 'Thiếu thông tin phòng chiếu hoặc suất chiếu để quét AI.',
+      };
+    }
+    try {
+      final response = await _dio.post(
+        '/api/v1/rooms/$cleanRoom/scan_now',
+        data: {'show_id': cleanShow},
+        options: Options(receiveTimeout: const Duration(seconds: 30)),
+      );
+      if (response.statusCode == 200 &&
+          response.data is Map &&
+          response.data['status'] == 'success') {
+        final data = Map<String, dynamic>.from(response.data as Map);
+        final cooldownSec =
+            (data['cooldown_seconds'] as num?)?.toInt() ??
+            defaultScanCooldownSeconds;
+        final globalCooldownSec =
+            (data['global_cooldown_seconds'] as num?)?.toInt() ??
+            defaultGlobalScanCooldownSeconds;
+        setRoomScanCooldown(cleanRoom, cooldownSec);
+        setGlobalScanCooldown(globalCooldownSec);
+
+        final summary = (data['summary'] is Map)
+            ? Map<String, dynamic>.from(data['summary'] as Map)
+            : <String, dynamic>{};
+        final alerts = (data['alerts'] is Map)
+            ? Map<String, dynamic>.from(data['alerts'] as Map)
+            : <String, dynamic>{};
+        final cam = (data['camera_capture'] is Map)
+            ? Map<String, dynamic>.from(data['camera_capture'] as Map)
+            : <String, dynamic>{};
+        final illegalCount =
+            (alerts['illegal_occupants'] as List?)?.length ?? 0;
+        final missingCount = (alerts['missing_guests'] as List?)?.length ?? 0;
+        lastManualScanSummary = {
+          'room_id': cleanRoom,
+          'show_id': cleanShow,
+          'detected_people': summary['total_detected_people'] ?? 0,
+          'scanned_tickets': (summary['tap_A_from_app'] as List?)?.length ?? 0,
+          'violations_count': illegalCount + missingCount,
+          'illegal_count': illegalCount,
+          'missing_count': missingCount,
+          'video_timestamp_label': cam['video_timestamp_label']?.toString(),
+          'inference_time_ms': (summary['inference_time_ms'] as num?)?.round(),
+          'scanned_at': DateTime.now().toIso8601String(),
+          'dismissed': false,
+        };
+
+        return {
+          'success': true,
+          'isCooldown': false,
+          'cooldown_seconds': cooldownSec,
+          'global_cooldown_seconds': globalCooldownSec,
+          'data': data,
+        };
+      }
+      final errMsg = (response.data is Map)
+          ? (response.data['error']?.toString() ?? 'Không thể quét AI.')
+          : 'Không thể quét AI.';
+      return {'success': false, 'isCooldown': false, 'error': errMsg};
+    } on DioException catch (e) {
+      final status = e.response?.statusCode;
+      final respData = e.response?.data;
+      if (status == 429 && respData is Map) {
+        final retryAfter =
+            (respData['retry_after_seconds'] as num?)?.toInt() ??
+            defaultScanCooldownSeconds;
+        final scope = respData['cooldown_scope']?.toString() ?? 'room';
+        if (scope == 'user') {
+          setGlobalScanCooldown(retryAfter);
+        } else {
+          setRoomScanCooldown(cleanRoom, retryAfter);
+        }
+        return {
+          'success': false,
+          'isCooldown': true,
+          'cooldown_scope': scope,
+          'retry_after_seconds': retryAfter,
+          'error':
+              respData['error']?.toString() ??
+              'Vui lòng chờ $retryAfter giây nữa để quét tiếp.',
+        };
+      }
+      String errMsg = 'Không thể kết nối máy chủ AI (kiểm tra mạng/Ngrok).';
+      if (respData is Map && respData['error'] != null) {
+        errMsg = respData['error'].toString();
+      } else if (e.type == DioExceptionType.receiveTimeout ||
+          e.type == DioExceptionType.connectionTimeout) {
+        errMsg = 'Quét AI quá thời gian chờ, vui lòng thử lại.';
+      }
+      debugPrint('[NETWORK] Lỗi triggerRoomAiScan: ${e.message}');
+      return {'success': false, 'isCooldown': false, 'error': errMsg};
+    } catch (e) {
+      debugPrint('[NETWORK] Lỗi triggerRoomAiScan: $e');
+      return {'success': false, 'isCooldown': false, 'error': e.toString()};
     }
   }
 }

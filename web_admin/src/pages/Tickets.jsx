@@ -2,13 +2,33 @@ import { useState, useEffect, useMemo } from 'react';
 import { getTicketsList, getShowtimes } from '../api/cineSightApi';
 import '../styles/dashboard.css';
 
+function getTodayIso() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
+function formatScannedTime(isoStr) {
+  if (!isoStr) return '--';
+  try {
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return isoStr;
+    const timePart = d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+    const datePart = d.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric' });
+    return `${timePart} · ${datePart}`;
+  } catch {
+    return isoStr;
+  }
+}
+
 export default function Tickets() {
   const [tickets, setTickets] = useState([]);
   const [showtimes, setShowtimes] = useState([]);
   const [loading, setLoading] = useState(false);
   const [apiMissing, setApiMissing] = useState(false);
+  const [errorMsg, setErrorMsg] = useState(null);
 
   const [selectedRoom, setSelectedRoom] = useState('room1');
+  const [selectedDate, setSelectedDate] = useState(getTodayIso);
   const [selectedShow, setSelectedShow] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -16,22 +36,31 @@ export default function Tickets() {
   useEffect(() => {
     const loadShows = async () => {
       try {
-        const list = await getShowtimes(selectedRoom);
-        setShowtimes(list);
-        if (list.length > 0) {
-          setSelectedShow(list[0].show_id);
+        let list = await getShowtimes(selectedRoom, selectedDate || null);
+        if ((!list || list.length === 0) && selectedDate) {
+          list = await getShowtimes(selectedRoom);
+        }
+        const safeList = Array.isArray(list) ? list : [];
+        setShowtimes(safeList);
+        if (safeList.length > 0) {
+          const withTickets = safeList.find(s => Number(s.sold_tickets_count) > 0);
+          setSelectedShow((withTickets || safeList[0]).show_id);
+        } else {
+          setSelectedShow('');
+          setTickets([]);
         }
       } catch {
         setShowtimes([]);
       }
     };
     loadShows();
-  }, [selectedRoom]);
+  }, [selectedRoom, selectedDate]);
 
   const fetchTickets = async () => {
     if (!selectedShow) return;
     setLoading(true);
     setApiMissing(false);
+    setErrorMsg(null);
     try {
       const data = await getTicketsList(selectedRoom, selectedShow);
       setTickets(data);
@@ -40,7 +69,7 @@ export default function Tickets() {
         setApiMissing(true);
         setTickets([]);
       } else {
-        alert("Lỗi khi tải danh sách vé: " + e.message);
+        setErrorMsg("Lỗi khi tải danh sách vé: " + (e.response?.data?.error || e.message));
       }
     }
     setLoading(false);
@@ -148,7 +177,18 @@ export default function Tickets() {
           </select>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 220, maxWidth: 380 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-dim)', whiteSpace: 'nowrap' }}>Ngày:</span>
+          <input
+            type="date"
+            value={selectedDate}
+            onChange={e => setSelectedDate(e.target.value)}
+            className="soc-input mono"
+            style={{ width: 138, height: 32, padding: '4px 8px', fontSize: 12 }}
+          />
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 240, maxWidth: 420 }}>
           <span style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-dim)', whiteSpace: 'nowrap' }}>Suất:</span>
           <select
             value={selectedShow}
@@ -157,13 +197,16 @@ export default function Tickets() {
             style={{ width: '100%', height: 32, padding: '4px 8px', fontSize: 12 }}
           >
             {showtimes.length === 0 ? (
-              <option value="2026-10-17T08:30">08:30 - 10:15 | 2DDUB Crayon Shinchan</option>
+              <option value="">Chưa có suất chiếu</option>
             ) : (
-              showtimes.map(s => (
-                <option key={s.show_id} value={s.show_id}>
-                  {s.start_time} - {s.end_time} ({s.duration_minutes}p) | {s.movie_name}
-                </option>
-              ))
+              showtimes.map(s => {
+                const cnt = Number(s.sold_tickets_count) || 0;
+                return (
+                  <option key={s.show_id} value={s.show_id}>
+                    {s.start_time} - {s.end_time} ({s.duration_minutes}p) | {s.movie_name}{cnt > 0 ? ` • [${cnt} vé]` : ''}
+                  </option>
+                );
+              })
             )}
           </select>
         </div>
@@ -207,6 +250,11 @@ export default function Tickets() {
           <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-dim)', fontSize: 13 }}>
             Đang tải dữ liệu vé...
           </div>
+        ) : errorMsg ? (
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: 32, gap: 10 }}>
+            <div style={{ color: 'var(--alert-red)', fontWeight: 700 }}>{errorMsg}</div>
+            <button onClick={fetchTickets} className="soc-btn" style={{ padding: '6px 14px', fontSize: 12 }}>Thử lại</button>
+          </div>
         ) : apiMissing ? (
           <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: 32 }}>
             <div style={{ color: 'var(--text-main)', fontWeight: 700, marginBottom: 4 }}>CHƯA KẾT NỐI API BACKEND</div>
@@ -217,9 +265,9 @@ export default function Tickets() {
             <table className="soc-table">
               <thead style={{ position: 'sticky', top: 0, backgroundColor: 'var(--surface)', zIndex: 1, boxShadow: '0 1px 0 var(--grid-line)' }}>
                 <tr>
-                  <th style={{ width: 180 }}>Mã Vé (Ticket ID)</th>
-                  <th style={{ width: 120 }}>Mã Ghế</th>
-                  <th style={{ width: 140 }}>Trạng Thái Quét</th>
+                  <th style={{ width: 190 }}>Mã Vé (Ticket ID)</th>
+                  <th style={{ width: 140 }}>Mã Ghế &amp; Hạng</th>
+                  <th style={{ width: 150 }}>Trạng Thái Quét</th>
                   <th className="align-right">Thời Gian Quét (Mobile)</th>
                   <th className="align-right" style={{ width: 140 }}>Đối Soát AI</th>
                 </tr>
@@ -237,8 +285,21 @@ export default function Tickets() {
                       {t.ticket_id}
                     </td>
                     <td className="mono font-bold" style={{ whiteSpace: 'nowrap', color: '#0F172A' }}>
-                      <span style={{ background: 'var(--bg-dark)', padding: '2px 6px', borderRadius: 4, border: '1px solid var(--grid-line)' }}>
-                        {t.seat_id}
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <span style={{ background: 'var(--bg-dark)', padding: '2px 7px', borderRadius: 4, border: '1px solid var(--grid-line)' }}>
+                          {t.seat_id}
+                        </span>
+                        <span style={{
+                          fontSize: 10.5,
+                          fontWeight: 700,
+                          padding: '1px 6px',
+                          borderRadius: 4,
+                          background: t.seat_tier === 'VIP' ? '#FEF3C7' : '#F1F5F9',
+                          color: t.seat_tier === 'VIP' ? '#B45309' : '#475569',
+                          border: t.seat_tier === 'VIP' ? '1px solid #FDE68A' : '1px solid #CBD5E1',
+                        }}>
+                          {t.seat_tier === 'VIP' ? 'VIP' : 'Thường'}
+                        </span>
                       </span>
                     </td>
                     <td>
@@ -255,11 +316,11 @@ export default function Tickets() {
                         gap: 4
                       }}>
                         <span style={{ width: 5, height: 5, borderRadius: '50%', background: '#14C692' }} />
-                        Đã quét
+                        {t.source === 'MANUAL_VERIFIED' ? 'Xác nhận tại ghế' : 'Đã quét QR'}
                       </span>
                     </td>
                     <td className="mono align-right" style={{ color: 'var(--text-dim)', whiteSpace: 'nowrap', fontSize: 12 }}>
-                      {t.scanned_at || '--'}
+                      {formatScannedTime(t.scanned_at)}
                     </td>
                     <td className="align-right" style={{ whiteSpace: 'nowrap' }}>
                       <span style={{

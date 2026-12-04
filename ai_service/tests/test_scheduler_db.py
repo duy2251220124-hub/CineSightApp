@@ -7,6 +7,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from database import cleanup_finished_showtimes_alerts
 from scheduler import (
     DEFAULT_CONFIG,
     SchedulerConfig,
@@ -221,8 +222,51 @@ class TestSchedulerDB(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_for_day(self.conn, self.D, self.cfg.ROOMS, write=False, table_name=tbl)
 
+    def test_cleanup_keeps_recent_manual_alerts_after_showtime_ends(self):
+        now = datetime.datetime.now(self.cfg.TZ)
+        ended = now - timedelta(hours=1)
+        upcoming = now + timedelta(hours=1)
+        ended_show = (ended - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M")
+        open_show = now.strftime("%Y-%m-%dT%H:%M")
+        cursor = self.conn.cursor()
+        cursor.executemany(
+            "INSERT INTO showtimes (room_id, movie_id, show_id, start_at, end_at, created_at) "
+            "VALUES (?, 1, ?, ?, ?, ?)",
+            [
+                ("room1", ended_show, f"{ended_show}:00+07:00", ended.isoformat(), ended.isoformat()),
+                ("room1", open_show, f"{open_show}:00+07:00", upcoming.isoformat(), now.isoformat()),
+            ],
+        )
+        cursor.execute("""
+            CREATE TABLE alerts (
+                id INTEGER PRIMARY KEY,
+                room_id TEXT,
+                show_id TEXT,
+                trigger_source TEXT,
+                timestamp TEXT,
+                resolved INTEGER DEFAULT 0
+            )
+        """)
+        recent = (now - timedelta(minutes=5)).isoformat()
+        stale = (now - timedelta(hours=5)).isoformat()
+        cursor.executemany(
+            "INSERT INTO alerts (room_id, show_id, trigger_source, timestamp) VALUES (?, ?, ?, ?)",
+            [
+                ("room1", ended_show, "MANUAL_OVERRIDE", recent),
+                ("room1", ended_show, "STAFF_MOBILE_MANUAL", recent),
+                ("room1", ended_show, "MANUAL_OVERRIDE", stale),
+                ("room1", ended_show, "AUTO_T_MINUS_3", recent),
+                ("room1", ended_show, None, recent),
+                ("room1", open_show, "AUTO_T_MINUS_3", recent),
+            ],
+        )
 
+        cleanup_finished_showtimes_alerts(cursor)
 
+        self.assertEqual(
+            cursor.execute("SELECT id FROM alerts WHERE resolved=0 ORDER BY id").fetchall(),
+            [(1,), (2,), (6,)],
+        )
 if __name__ == "__main__":
     unittest.main()
 

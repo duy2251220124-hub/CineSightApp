@@ -163,6 +163,28 @@ export const getActiveAlertsData = async (roomId = null) => {
   return res.data || { alerts: [], grouped_alerts: [] };
 };
 
+export const getAlertSnapshotInfo = async (roomId, showId = null) => {
+  const params = {};
+  if (showId) params.show_id = showId;
+  const res = await api.get(`/api/v1/alerts/snapshot/${encodeURIComponent(roomId)}/info`, { params });
+  return res.data;
+};
+
+export const getAlertSnapshotUrl = (roomId, showId = null, mode = 'annotated', versionKey = '') => {
+  const qs = new URLSearchParams();
+  if (showId) qs.set('show_id', showId);
+  qs.set('mode', mode);
+  if (versionKey) qs.set('v', versionKey);
+  return `${API_BASE}/api/v1/alerts/snapshot/${encodeURIComponent(roomId)}?${qs.toString()}`;
+};
+
+export const scanRoomNow = async (roomId, showId) => {
+  const res = await api.post(`/api/v1/rooms/${encodeURIComponent(roomId)}/scan_now`, {
+    show_id: showId,
+  });
+  return res.data;
+};
+
 export const resolveRoomAlerts = async (roomId, showId, resolution = 'violation_handled') => {
   const res = await api.post('/api/v1/resolve_room_alerts', {
     room_id: roomId,
@@ -179,8 +201,11 @@ export const healthCheck = async () => {
   return res.data;
 };
 
-export const resolveAlert = async (alertId, resolution = 'violation_handled') => {
-  const res = await api.post(`/api/v1/resolve_alert/${alertId}`, { resolution });
+export const resolveAlert = async (alertId, resolution = 'violation_handled', singleOnly = false) => {
+  const res = await api.post(`/api/v1/resolve_alert/${alertId}`, {
+    resolution,
+    single_only: Boolean(singleOnly),
+  });
   return res.data;
 };
 

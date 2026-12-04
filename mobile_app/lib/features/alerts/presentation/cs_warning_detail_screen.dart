@@ -171,15 +171,18 @@ class _CSWarningDetailScreenState extends State<CSWarningDetailScreen> {
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            Text(
-                              'VỊ TRÍ TRÊN SƠ ĐỒ RẠP ($room)',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.bold,
-                                letterSpacing: 1.0,
-                                color: CSAppColors.muted,
+                            Expanded(
+                              child: Text(
+                                'VỊ TRÍ TRÊN SƠ ĐỒ RẠP ($room)',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.bold,
+                                  letterSpacing: 1.0,
+                                  color: CSAppColors.muted,
+                                ),
                               ),
                             ),
+                            const SizedBox(width: 8),
                             Container(
                               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                               decoration: BoxDecoration(

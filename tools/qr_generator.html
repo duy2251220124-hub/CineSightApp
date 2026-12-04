@@ -3,15 +3,15 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>CineSight · Trình Tạo Vé Xem Phim Mã QR</title>
+  <title>CineSight · Trình Tạo Vé QR (Góc Camera Hồng Ngoại)</title>
   <style>
     :root {
-      --bg: #0A0E17;
-      --card-bg: #121826;
-      --card-inner: #182234;
-      --card-hover: #1E2B42;
-      --border: #24324D;
-      --border-focus: #3B82F6;
+      --bg: #080C14;
+      --card-bg: #111827;
+      --card-inner: #162033;
+      --card-hover: #1D2B44;
+      --border: #23324D;
+      --border-focus: #38BDF8;
       --primary: #2563EB;
       --primary-light: #3B82F6;
       --accent: #38BDF8;
@@ -19,6 +19,7 @@
       --danger: #EF4444;
       --warning: #F59E0B;
       --purple: #8B5CF6;
+      --couple: #EC4899;
       --text: #F8FAFC;
       --muted: #94A3B8;
       --seat-empty: #1E293B;
@@ -36,7 +37,7 @@
       background: var(--bg);
       color: var(--text);
       min-height: 100vh;
-      padding: 20px 24px 60px 24px;
+      padding: 16px 22px 56px 22px;
     }
 
     /* TOP HEADER */
@@ -44,42 +45,44 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding-bottom: 18px;
+      padding-bottom: 14px;
       border-bottom: 1px solid var(--border);
-      margin-bottom: 22px;
+      margin-bottom: 18px;
       flex-wrap: wrap;
-      gap: 16px;
+      gap: 12px;
     }
 
     .brand {
       display: flex;
       align-items: center;
-      gap: 14px;
+      gap: 12px;
     }
 
     .brand-icon {
-      width: 46px;
-      height: 46px;
-      background: linear-gradient(135deg, #2563EB, #0284C7);
-      border-radius: 12px;
+      width: 42px;
+      height: 42px;
+      background: linear-gradient(135deg, #2563EB, #0EA5E9);
+      border-radius: 11px;
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 24px;
-      box-shadow: 0 4px 16px rgba(37, 99, 235, 0.4);
+      font-size: 20px;
+      box-shadow: 0 4px 16px rgba(14, 165, 233, 0.35);
+      flex-shrink: 0;
     }
 
     .brand-title h1 {
-      font-size: 20px;
+      font-size: 18px;
       font-weight: 800;
       letter-spacing: -0.3px;
       display: flex;
       align-items: center;
       gap: 8px;
+      flex-wrap: wrap;
     }
 
     .brand-title p {
-      font-size: 13px;
+      font-size: 12.5px;
       color: var(--muted);
       margin-top: 2px;
     }
@@ -88,49 +91,82 @@
       display: flex;
       gap: 8px;
       flex-wrap: wrap;
+      align-items: center;
     }
 
     .badge {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      padding: 6px 12px;
+      gap: 6px;
+      padding: 6px 11px;
       border-radius: 8px;
       font-size: 12px;
       font-weight: 600;
-      background: rgba(37, 99, 235, 0.12);
+      background: rgba(37, 99, 235, 0.14);
       color: #60A5FA;
-      border: 1px solid rgba(37, 99, 235, 0.3);
+      border: 1px solid rgba(37, 99, 235, 0.32);
     }
     .badge.green {
-      background: rgba(16, 185, 129, 0.12);
+      background: rgba(16, 185, 129, 0.14);
       color: #34D399;
-      border-color: rgba(16, 185, 129, 0.3);
+      border-color: rgba(16, 185, 129, 0.35);
     }
-
-    /* MAIN LAYOUT: 2 COLUMNS (LEFT: SETUP, RIGHT: TICKETS OUTPUT) */
-    .workspace {
-      display: grid;
-      grid-template-columns: 560px 1fr;
-      gap: 24px;
-      align-items: start;
+    .badge.offline {
+      background: rgba(239, 68, 68, 0.14);
+      color: #F87171;
+      border-color: rgba(239, 68, 68, 0.35);
     }
-    @media (max-width: 1200px) {
-      .workspace {
-        grid-template-columns: 1fr;
-      }
-    }
-
-    /* CARDS & PANELS */
-    .panel {
-      background: var(--card-bg);
+    .server-input-inline {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      background: var(--card-inner);
       border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 20px;
+      border-radius: 8px;
+      padding: 3px 8px;
+    }
+    .server-input-inline input {
+      background: transparent;
+      border: none;
+      color: #CBD5E1;
+      font-size: 11.5px;
+      font-family: monospace;
+      width: 170px;
+      padding: 3px 2px;
+      outline: none;
+    }
+    .server-input-inline button {
+      background: rgba(56, 189, 248, 0.15);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: #38BDF8;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+    .server-input-inline button:hover {
+      background: rgba(56, 189, 248, 0.28);
+    }
+
+    /* MAIN STACKED FLOW */
+    .main-stack {
       display: flex;
       flex-direction: column;
       gap: 18px;
-      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.2);
+      max-width: 1580px;
+      margin: 0 auto;
+    }
+
+    .panel {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 15px;
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
     }
 
     .panel-header {
@@ -138,12 +174,14 @@
       justify-content: space-between;
       align-items: center;
       border-bottom: 1px solid var(--border);
-      padding-bottom: 12px;
+      padding-bottom: 10px;
+      flex-wrap: wrap;
+      gap: 10px;
     }
 
     .panel-title {
-      font-size: 15px;
-      font-weight: 700;
+      font-size: 13.5px;
+      font-weight: 800;
       display: flex;
       align-items: center;
       gap: 8px;
@@ -152,281 +190,719 @@
       letter-spacing: 0.5px;
     }
 
-    .form-group {
-      display: flex;
-      flex-direction: column;
-      gap: 7px;
+    .step-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      background: linear-gradient(135deg, #2563EB, #0EA5E9);
+      color: #FFF;
+      font-size: 12px;
+      font-weight: 900;
     }
 
-    label {
-      font-size: 12px;
-      font-weight: 700;
-      color: #94A3B8;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
+    /* STEP 1: SHOWTIME PICKER CONTROLS */
+    .showtime-toolbar {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
     }
 
-    label small {
-      text-transform: none;
-      font-size: 11px;
-      font-weight: 500;
-      color: var(--accent);
+    .pill-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
     }
 
-    /* ROOM SELECTOR BUTTONS */
-    .room-grid {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 8px;
-    }
-    .room-btn {
-      padding: 10px 8px;
+    .filter-pill {
+      padding: 6px 12px;
+      border-radius: 8px;
       background: var(--card-inner);
       border: 1px solid var(--border);
-      border-radius: 10px;
-      color: #E2E8F0;
-      font-size: 13px;
+      color: #CBD5E1;
+      font-size: 12px;
       font-weight: 700;
       cursor: pointer;
-      display: flex;
-      flex-direction: column;
+      transition: all 0.15s;
+      display: inline-flex;
       align-items: center;
-      gap: 4px;
-      transition: all 0.2s;
+      gap: 6px;
     }
-    .room-btn small {
-      font-size: 10px;
-      color: var(--muted);
-      font-weight: 500;
-    }
-    .room-btn:hover {
-      border-color: rgba(255, 255, 255, 0.3);
-      background: var(--card-hover);
-    }
-    .room-btn.active {
-      background: rgba(37, 99, 235, 0.2);
-      border-color: var(--primary-light);
+    .filter-pill:hover {
+      border-color: rgba(56, 189, 248, 0.5);
       color: #FFF;
-      box-shadow: 0 0 12px rgba(37, 99, 235, 0.35);
     }
-    .room-btn.active small {
+    .filter-pill.active {
+      background: rgba(37, 99, 235, 0.22);
+      border-color: #38BDF8;
+      color: #FFF;
+      box-shadow: 0 0 10px rgba(56, 189, 248, 0.2);
+    }
+    .filter-pill .cnt {
+      background: rgba(255, 255, 255, 0.1);
+      padding: 1px 6px;
+      border-radius: 99px;
+      font-size: 10.5px;
       color: #93C5FD;
     }
+    .filter-pill.active .cnt {
+      background: rgba(56, 189, 248, 0.25);
+      color: #E0F2FE;
+    }
 
-    /* INPUTS */
     input[type="date"], input[type="time"], input[type="text"], select {
       background: var(--card-inner);
       border: 1px solid var(--border);
-      border-radius: 9px;
-      padding: 10px 12px;
+      border-radius: 8px;
+      padding: 7px 10px;
       color: #FFF;
-      font-size: 14px;
+      font-size: 13px;
       outline: none;
-      transition: all 0.2s;
-      width: 100%;
+      transition: all 0.15s;
     }
     input:focus, select:focus {
-      border-color: var(--primary-light);
-      box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.25);
+      border-color: var(--border-focus);
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.2);
     }
 
-    .row-2 {
+    /* SHOWTIME CARDS STRIP / GRID */
+    .showtime-grid {
       display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 12px;
+      grid-template-columns: repeat(auto-fill, minmax(265px, 1fr));
+      gap: 10px;
+      max-height: 235px;
+      overflow-y: auto;
+      padding-right: 4px;
+    }
+    .showtime-grid::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .showtime-grid::-webkit-scrollbar-thumb {
+      background: #2C3E5E;
+      border-radius: 99px;
     }
 
-    /* PRESET TIME PILLS (24H FORMAT) */
-    .time-groups {
+    .showtime-card {
+      background: var(--card-inner);
+      border: 1.5px solid var(--border);
+      border-radius: 12px;
+      padding: 9px 10px;
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      cursor: pointer;
+      transition: all 0.16s;
+      position: relative;
+      text-align: left;
+    }
+    .showtime-card:hover {
+      background: var(--card-hover);
+      border-color: rgba(56, 189, 248, 0.55);
+      transform: translateY(-1px);
+    }
+    .showtime-card.is-live {
+      border-color: rgba(16, 185, 129, 0.55);
+      background: linear-gradient(135deg, rgba(16, 185, 129, 0.1), var(--card-inner));
+    }
+    .showtime-card.active {
+      border-color: #38BDF8 !important;
+      background: linear-gradient(135deg, rgba(14, 165, 233, 0.22), rgba(37, 99, 235, 0.16)) !important;
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.25), 0 6px 16px rgba(2, 132, 199, 0.25);
+    }
+
+    .st-poster {
+      width: 44px;
+      height: 64px;
+      border-radius: 7px;
+      object-fit: cover;
+      background: #0F172A;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      flex-shrink: 0;
+    }
+    .st-body {
+      flex: 1;
+      min-width: 0;
       display: flex;
       flex-direction: column;
-      gap: 6px;
-      background: rgba(0, 0, 0, 0.2);
-      padding: 10px 12px;
-      border-radius: 10px;
-      border: 1px solid rgba(255, 255, 255, 0.05);
+      gap: 4px;
     }
-    .time-row {
+    .st-top-row {
       display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .st-time {
+      font-size: 14px;
+      font-weight: 900;
+      color: #FFF;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.2px;
+    }
+    .st-time small {
+      font-size: 11px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .st-status {
+      font-size: 10px;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 99px;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .st-status.live {
+      background: rgba(16, 185, 129, 0.22);
+      color: #34D399;
+      border: 1px solid rgba(16, 185, 129, 0.5);
+    }
+    .st-status.soon {
+      background: rgba(245, 158, 11, 0.2);
+      color: #FBBF24;
+      border: 1px solid rgba(245, 158, 11, 0.45);
+    }
+    .st-status.upcoming {
+      background: rgba(56, 189, 248, 0.14);
+      color: #7DD3FC;
+      border: 1px solid rgba(56, 189, 248, 0.3);
+    }
+    .pulse-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #10B981;
+      animation: pulseLive 1.4s infinite;
+    }
+    @keyframes pulseLive {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.4; transform: scale(1.4); }
+    }
+    .st-movie {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #F1F5F9;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .st-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--muted);
+      flex-wrap: wrap;
+    }
+    .st-room-tag {
+      background: rgba(99, 102, 241, 0.2);
+      color: #A5B4FC;
+      border: 1px solid rgba(99, 102, 241, 0.35);
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-weight: 700;
+      font-size: 10.5px;
+    }
+    .st-ticket-tag {
+      color: #C4B5FD;
+      font-weight: 700;
+    }
+
+    .showtime-empty {
+      padding: 20px;
+      text-align: center;
+      background: rgba(15, 23, 42, 0.6);
+      border: 1px dashed var(--border);
+      border-radius: 12px;
+      color: var(--muted);
+      font-size: 13px;
+      display: flex;
+      flex-direction: column;
       align-items: center;
       gap: 10px;
     }
-    .time-label {
+
+    /* MANUAL OVERRIDE DRAWER */
+    .manual-drawer {
+      display: none;
+      background: rgba(8, 12, 20, 0.65);
+      border: 1px dashed rgba(245, 158, 11, 0.45);
+      border-radius: 11px;
+      padding: 12px;
+      gap: 10px;
+      grid-template-columns: repeat(4, 1fr);
+      align-items: end;
+    }
+    .manual-drawer.open {
+      display: grid;
+    }
+    @media (max-width: 900px) {
+      .manual-drawer.open {
+        grid-template-columns: 1fr 1fr;
+      }
+    }
+    .form-field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .form-field label {
       font-size: 11px;
       font-weight: 700;
-      color: var(--muted);
-      width: 48px;
+      color: #94A3B8;
+      text-transform: uppercase;
     }
+
+    /* STEP 2: IR CAMERA SEAT STUDIO (WIDE 16:9 MAP + STICKY SUMMARY PANEL) */
+    .studio-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 365px;
+      gap: 18px;
+      align-items: start;
+    }
+    @media (max-width: 1120px) {
+      .studio-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .map-toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .view-tabs {
+      display: inline-flex;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 3px;
+      gap: 3px;
+    }
+    .view-tab {
+      padding: 5px 11px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .view-tab.active {
+      background: linear-gradient(135deg, #2563EB, #0284C7);
+      color: #FFF;
+      box-shadow: 0 2px 8px rgba(2, 132, 199, 0.35);
+    }
+
+    .map-tools-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .opacity-ctrl {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--card-inner);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 4px 9px;
+    }
+    .opacity-ctrl input[type="range"] {
+      width: 68px;
+      accent-color: #38BDF8;
+      cursor: pointer;
+    }
+    .mark-opacity-value {
+      min-width: 4ch;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+    #btnDownloadMarkedCctv:disabled,
+    #btnClearSeatMarks:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    .cctv-export-status {
+      color: #FCA5A5;
+      font-size: 11.5px;
+    }
+    .cctv-export-status:empty {
+      display: none;
+    }
+
+    /* INFRARED CAMERA CALIBRATION STAGE */
+    .ir-stage-wrapper {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .ir-stage-wrapper.expanded {
+      position: fixed;
+      inset: 14px;
+      z-index: 9999;
+      background: #080C14;
+      border: 2px solid #38BDF8;
+      border-radius: 16px;
+      padding: 14px 18px;
+      box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.82);
+      overflow: auto;
+    }
+    .ir-stage-wrapper.expanded .ir-stage {
+      max-height: calc(100vh - 155px);
+      margin: 0 auto;
+    }
+
+    .ir-stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #05080F;
+      border: 1.5px solid #2A3B58;
+      border-radius: 12px;
+      overflow: hidden;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+    .ir-stage.drag-over {
+      border-color: #38BDF8;
+      box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.35);
+    }
+
+    .ir-bg-img {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: fill;
+      display: block;
+      pointer-events: none;
+      filter: contrast(1.04);
+    }
+
+    .ir-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    .ir-seat-g {
+      cursor: pointer;
+    }
+    .ir-seat-poly {
+      transition: fill 0.1s, stroke 0.1s, stroke-width 0.1s;
+    }
+    .ir-seat-g:hover .ir-seat-poly {
+      filter: brightness(1.35);
+      stroke-width: 4.2px !important;
+    }
+    .ir-seat-text {
+      pointer-events: none;
+    }
+
+    /* Floating HUD overlays on IR Camera Map */
+    .ir-hud-top {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      right: 10px;
+      display: flex;
+      justify-content: flex-end;
+      align-items: flex-start;
+      pointer-events: none;
+      gap: 8px;
+      z-index: 4;
+    }
+    .ir-hud-pill {
+      background: rgba(8, 12, 20, 0.82);
+      backdrop-filter: blur(6px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #E2E8F0;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 5px 10px;
+      border-radius: 8px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .ir-hud-hover {
+      background: rgba(2, 132, 199, 0.9);
+      border-color: #7DD3FC;
+      color: #FFF;
+      opacity: 0;
+      transition: opacity 0.12s;
+    }
+    .ir-hud-hover.visible {
+      opacity: 1;
+    }
+
+    .ir-direction-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: var(--muted);
+      background: rgba(15, 23, 42, 0.7);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 12px;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    /* 2D FALLBACK / ALTERNATE GRID */
+    .grid2d-container {
+      background: var(--card-inner);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 12px;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      overflow-x: auto;
+      gap: 10px;
+    }
+    .grid2d-container.active {
+      display: flex;
+    }
+    .screen-bar {
+      width: 76%;
+      max-width: 560px;
+      height: 18px;
+      background: linear-gradient(180deg, #38BDF8 0%, rgba(56, 189, 248, 0.08) 100%);
+      border-radius: 50% 50% 0 0 / 16px 16px 0 0;
+      text-align: center;
+      font-size: 9.5px;
+      font-weight: 800;
+      letter-spacing: 2px;
+      color: #E0F2FE;
+      line-height: 18px;
+      box-shadow: 0 4px 14px rgba(56, 189, 248, 0.3);
+    }
+    .screen-bar.bottom-screen {
+      border-radius: 0 0 50% 50% / 0 0 16px 16px;
+      background: linear-gradient(0deg, #38BDF8 0%, rgba(56, 189, 248, 0.08) 100%);
+    }
+    .seatmap-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      align-items: center;
+    }
+    .seat-row {
+      display: flex;
+      gap: 4px;
+      align-items: center;
+    }
+    .row-label {
+      width: 18px;
+      font-size: 10px;
+      font-weight: 800;
+      color: var(--muted);
+      text-align: center;
+    }
+    .seat-btn {
+      width: 30px;
+      height: 26px;
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(52, 211, 153, 0.45);
+      border-radius: 5px;
+      color: #CBD5E1;
+      font-size: 9.5px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: all 0.1s;
+      user-select: none;
+    }
+    .seat-btn.tier-vip {
+      background: rgba(245, 158, 11, 0.16);
+      border-color: rgba(251, 191, 36, 0.55);
+      color: #FDE68A;
+    }
+    .seat-btn.tier-couple {
+      background: rgba(236, 72, 153, 0.18);
+      border-color: rgba(244, 114, 182, 0.55);
+      color: #FBCFE8;
+    }
+    .seat-btn.synced-booked {
+      background: rgba(139, 92, 246, 0.32);
+      border-color: #C4B5FD;
+      border-style: dashed;
+      color: #EDE9FE;
+    }
+    .seat-btn.maintenance {
+      background: rgba(239, 68, 68, 0.2);
+      border-color: rgba(248, 113, 113, 0.55);
+      color: #FCA5A5;
+    }
+    .seat-btn:hover {
+      transform: scale(1.12);
+      z-index: 2;
+      color: #FFF;
+    }
+    .seat-btn.selected {
+      background: #0284C7 !important;
+      border: 1.5px solid #7DD3FC !important;
+      color: #FFF !important;
+      font-weight: 900;
+      box-shadow: 0 0 10px rgba(14, 165, 233, 0.7);
+      transform: scale(1.06);
+    }
+    .seat-btn.spacer {
+      visibility: hidden;
+      pointer-events: none;
+      width: 30px;
+      height: 26px;
+    }
+
+    .seatmap-legend {
+      display: flex;
+      gap: 14px;
+      font-size: 11px;
+      color: var(--muted);
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+    .legend-item {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .legend-box {
+      width: 13px;
+      height: 13px;
+      border-radius: 3px;
+      border: 1.5px solid rgba(255, 255, 255, 0.3);
+    }
+
+    /* RIGHT SUMMARY SIDEBAR */
+    .summary-card {
+      background: var(--card-inner);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      display: flex;
+      gap: 12px;
+      align-items: center;
+    }
+    .summary-poster {
+      width: 56px;
+      height: 82px;
+      border-radius: 8px;
+      object-fit: cover;
+      background: #0F172A;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      flex-shrink: 0;
+    }
+    .summary-info {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .summary-title {
+      font-size: 14px;
+      font-weight: 800;
+      color: #FFF;
+      line-height: 1.25;
+    }
+    .summary-sub {
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .summary-chips {
+      display: flex;
+      gap: 5px;
+      flex-wrap: wrap;
+      margin-top: 2px;
+    }
+
+    .tier-breakdown {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+    }
+    .tier-stat {
+      background: var(--card-inner);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 8px;
+      text-align: center;
+    }
+    .tier-stat .val {
+      font-size: 16px;
+      font-weight: 900;
+      color: #FFF;
+    }
+    .tier-stat .lbl {
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--muted);
+      text-transform: uppercase;
+      margin-top: 1px;
+    }
+
     .chips-wrap {
       display: flex;
-      gap: 6px;
+      gap: 5px;
       flex-wrap: wrap;
       align-items: center;
     }
     .chip {
-      padding: 3px 9px;
+      padding: 4px 8px;
       border-radius: 6px;
       background: var(--card-inner);
       border: 1px solid var(--border);
       font-size: 11px;
       color: #CBD5E1;
       cursor: pointer;
-      font-weight: 600;
-      transition: all 0.15s;
+      font-weight: 700;
+      transition: all 0.14s;
     }
     .chip:hover {
-      border-color: var(--primary-light);
+      border-color: #38BDF8;
       color: #FFF;
-    }
-    .chip.active {
-      background: var(--primary);
-      border-color: var(--primary-light);
-      color: #FFF;
-      font-weight: 700;
-    }
-
-    /* MOVIE SELECTION WITH POSTER PREVIEW */
-    .movie-box {
-      display: flex;
-      gap: 12px;
-      align-items: center;
-      background: var(--card-inner);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px;
-    }
-    .movie-poster-preview {
-      width: 52px;
-      height: 74px;
-      border-radius: 6px;
-      object-fit: cover;
-      background: #0F172A;
-      border: 1px solid rgba(255, 255, 255, 0.15);
-      flex-shrink: 0;
-    }
-    .movie-inputs {
-      flex: 1;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      min-width: 0;
-    }
-
-    /* SEAT MAP 2D */
-    .seatmap-container {
-      background: var(--card-inner);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 14px 10px 10px 10px;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      overflow-x: auto;
-    }
-    .screen-bar {
-      width: 80%;
-      height: 14px;
-      background: linear-gradient(180deg, #38BDF8 0%, rgba(56, 189, 248, 0.05) 100%);
-      border-radius: 50% 50% 0 0 / 14px 14px 0 0;
-      margin-bottom: 14px;
-      text-align: center;
-      font-size: 8.5px;
-      font-weight: 800;
-      letter-spacing: 2px;
-      color: #E0F2FE;
-      box-shadow: 0 4px 12px rgba(56, 189, 248, 0.35);
-    }
-    .seatmap-grid {
-      display: flex;
-      flex-direction: column;
-      gap: 3.5px;
-      align-items: center;
-      margin-bottom: 8px;
-    }
-    .seat-row {
-      display: flex;
-      gap: 3px;
-      align-items: center;
-    }
-    .row-label {
-      width: 14px;
-      font-size: 9px;
-      font-weight: 800;
-      color: var(--muted);
-      text-align: center;
-    }
-    .seat-btn {
-      width: 25px;
-      height: 23px;
-      background: var(--seat-empty);
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      border-radius: 5px;
-      color: #94A3B8;
-      font-size: 9px;
-      font-weight: 700;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      cursor: pointer;
-      transition: all 0.12s;
-    }
-    .seat-btn:hover {
-      transform: scale(1.15);
-      background: #334155;
-      color: #FFF;
-      z-index: 2;
-    }
-    .seat-btn.selected {
-      background: #0284C7 !important;
-      border-color: #38BDF8 !important;
-      color: #FFF !important;
-      font-weight: 900;
-      box-shadow: 0 0 8px rgba(2, 132, 199, 0.7);
-      transform: scale(1.08);
-    }
-    .seat-btn.spacer {
-      visibility: hidden;
-      pointer-events: none;
-      width: 25px;
-      height: 23px;
-    }
-
-    .seatmap-legend {
-      display: flex;
-      gap: 16px;
-      font-size: 11px;
-      color: var(--muted);
-      margin-top: 4px;
-      justify-content: center;
-    }
-    .legend-item {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .legend-box {
-      width: 14px;
-      height: 14px;
-      border-radius: 3px;
-      border: 1px solid rgba(255, 255, 255, 0.2);
+      background: var(--card-hover);
     }
 
     /* BUTTONS */
     .btn {
-      padding: 12px 18px;
+      padding: 12px 16px;
       border-radius: 10px;
-      font-size: 14px;
-      font-weight: 700;
+      font-size: 13.5px;
+      font-weight: 800;
       border: none;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
       justify-content: center;
       gap: 8px;
-      transition: all 0.2s;
+      transition: all 0.18s;
     }
     .btn-primary {
       background: linear-gradient(135deg, #2563EB, #0284C7);
@@ -443,15 +919,47 @@
       color: var(--text);
     }
     .btn-outline:hover {
-      background: rgba(255, 255, 255, 0.05);
-      border-color: #FFF;
+      background: rgba(255, 255, 255, 0.06);
+      border-color: #60A5FA;
+    }
+    .btn-sm {
+      padding: 5px 10px;
+      font-size: 11.5px;
+      font-weight: 700;
+      border-radius: 7px;
+      cursor: pointer;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--border);
+      color: #E2E8F0;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: all 0.15s;
+    }
+    .btn-sm:hover {
+      background: rgba(37, 99, 235, 0.22);
+      border-color: #38BDF8;
+      color: #FFF;
+    }
+    .btn-sm.accent {
+      background: rgba(14, 165, 233, 0.16);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: #7DD3FC;
+    }
+    .btn-sm.danger {
+      color: #FCA5A5;
+      border-color: rgba(239, 68, 68, 0.35);
+    }
+    .btn-sm.danger:hover {
+      background: rgba(239, 68, 68, 0.18);
+      border-color: #EF4444;
     }
 
-    /* RIGHT COLUMN: TICKETS OUTPUT */
+    /* STEP 3: TICKETS OUTPUT */
     .output-area {
       display: flex;
       flex-direction: column;
-      gap: 16px;
+      gap: 14px;
     }
     .output-bar {
       background: var(--card-bg);
@@ -468,21 +976,21 @@
       display: flex;
       gap: 18px;
       font-size: 13px;
+      flex-wrap: wrap;
     }
     .output-meta strong {
       color: #FFF;
     }
 
-    /* REALISTIC TICKET CARDS WITH POSTER */
     .tickets-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
-      gap: 18px;
+      grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+      gap: 16px;
     }
     .ticket-card {
       background: var(--card-bg);
       border: 1px solid var(--border);
-      border-radius: 16px;
+      border-radius: 15px;
       overflow: hidden;
       display: flex;
       flex-direction: column;
@@ -491,9 +999,9 @@
       transition: all 0.2s;
     }
     .ticket-card:hover {
-      transform: translateY(-3px);
+      transform: translateY(-2px);
       box-shadow: 0 8px 26px rgba(0, 0, 0, 0.55);
-      border-color: rgba(59, 130, 246, 0.5);
+      border-color: rgba(56, 189, 248, 0.5);
     }
 
     .ticket-header-banner {
@@ -505,8 +1013,8 @@
       border-bottom: 1px solid rgba(255, 255, 255, 0.06);
     }
     .ticket-poster-img {
-      width: 64px;
-      height: 92px;
+      width: 60px;
+      height: 86px;
       border-radius: 8px;
       object-fit: cover;
       box-shadow: 0 4px 12px rgba(0, 0, 0, 0.6);
@@ -538,14 +1046,20 @@
     .ticket-seat-badge {
       display: inline-block;
       align-self: flex-start;
-      margin-top: 4px;
+      margin-top: 3px;
       background: linear-gradient(135deg, #0284C7, #0369A1);
       color: #FFF;
-      font-size: 13px;
+      font-size: 12px;
       font-weight: 900;
       padding: 2px 8px;
       border-radius: 5px;
-      letter-spacing: 0.5px;
+      letter-spacing: 0.4px;
+    }
+    .ticket-seat-badge.vip {
+      background: linear-gradient(135deg, #D97706, #B45309);
+    }
+    .ticket-seat-badge.couple {
+      background: linear-gradient(135deg, #DB2777, #9D174D);
     }
     .ticket-customer-name {
       font-size: 11px;
@@ -553,13 +1067,11 @@
       margin-top: 2px;
     }
 
-    /* DOTTED TEAR LINE WITH NOTCHES */
     .ticket-stub-divider {
       position: relative;
       display: flex;
       align-items: center;
       height: 16px;
-      margin: 0;
       overflow: hidden;
     }
     .stub-line {
@@ -578,7 +1090,6 @@
     .notch-left { left: -8px; }
     .notch-right { right: -8px; }
 
-    /* QR CODE SECTION */
     .ticket-qr-section {
       display: flex;
       flex-direction: column;
@@ -609,7 +1120,6 @@
       font-weight: 700;
       margin-top: 8px;
     }
-
     .ticket-actions {
       padding: 10px 14px;
       border-top: 1px solid var(--border);
@@ -617,29 +1127,11 @@
       justify-content: space-between;
       background: rgba(0, 0, 0, 0.25);
     }
-    .btn-sm {
-      padding: 6px 10px;
-      font-size: 11.5px;
-      font-weight: 600;
-      border-radius: 6px;
-      cursor: pointer;
-      background: rgba(255, 255, 255, 0.06);
-      border: 1px solid var(--border);
-      color: #FFF;
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-    }
-    .btn-sm:hover {
-      background: rgba(37, 99, 235, 0.2);
-      border-color: var(--primary-light);
-    }
 
     /* PRINT STYLES */
     @media print {
       body { background: #FFF !important; color: #000 !important; padding: 0 !important; }
       .header, .panel, .output-bar, .ticket-actions { display: none !important; }
-      .workspace { display: block !important; }
       .tickets-grid { display: grid !important; grid-template-columns: repeat(2, 1fr) !important; gap: 14px !important; }
       .ticket-card { border: 2px solid #000 !important; background: #FFF !important; color: #000 !important; box-shadow: none !important; page-break-inside: avoid; }
       .ticket-header-banner { background: #EEE !important; color: #000 !important; }
@@ -655,141 +1147,260 @@
   <!-- TOP HEADER -->
   <div class="header">
     <div class="brand">
-      <div class="brand-icon"></div>
+      <div class="brand-icon">🎬</div>
       <div class="brand-title">
-        <h1>CineSight · Trình Tạo Vé Mã QR <span style="font-size:12px; background:#1E3A8A; color:#60A5FA; padding:2px 8px; border-radius:6px;">PRO</span></h1>
-        <p>Tạo nhanh danh sách vé QR xem phim kèm ảnh bìa poster chính thức</p>
+        <h1>
+          CineSight · Tạo Vé Mã QR
+          <span style="font-size:11px; background:#0C4A6E; color:#38BDF8; padding:2px 8px; border-radius:6px; border:1px solid rgba(56,189,248,0.35);">GÓC CAMERA HỒNG NGOẠI</span>
+        </h1>
+        <p>Chọn nhanh 1 chạm từ các suất đang chiếu về sau · Chạm hoặc kéo chuột trực tiếp trên sơ đồ hiệu chuẩn CCTV</p>
       </div>
     </div>
     <div class="badges">
-      <div class="badge green">● Đồng bộ Mobile App & Server AI</div>
-      <div class="badge" id="liveClock">19:00:00 (UTC+7)</div>
+      <div class="server-input-inline" title="Địa chỉ máy chủ AI Service (mặc định http://127.0.0.1:8000)">
+        <span style="font-size:11px;color:#64748B;">API:</span>
+        <input type="text" id="apiBaseInput" value="http://127.0.0.1:8000" spellcheck="false">
+        <button type="button" onclick="applyApiBase()">Kết nối</button>
+      </div>
+      <div class="badge" id="serverStatusBadge">⏳ Đang kết nối...</div>
+      <div class="badge" id="liveClock">--:--:-- (UTC+7)</div>
     </div>
   </div>
 
-  <div class="workspace">
-    <!-- LEFT: SETUP FORM & SEATMAP -->
+  <div class="main-stack">
+    <!-- BƯỚC 1: CHỌN SUẤT CHIẾU (CHỈ HIỆN TỪ SUẤT ĐANG CHIẾU VỀ SAU) -->
     <div class="panel">
       <div class="panel-header">
-        <div class="panel-title">THIẾT LẬP THÔNG TIN VÉ</div>
-        <div style="font-size:12px; color:var(--muted);" id="roomBadgeDesc">Phòng 4: VIP Cinema</div>
-      </div>
-
-      <!-- 1. CHỌN PHÒNG CHIẾU -->
-      <div class="form-group">
-        <label>1. Chọn phòng chiếu</label>
-        <div class="room-grid">
-          <div class="room-btn" data-room="room1" onclick="selectRoom('room1')">
-            <span>Phòng 1</span>
-            <small>Standard 2D</small>
-          </div>
-          <div class="room-btn" data-room="room2" onclick="selectRoom('room2')">
-            <span>Phòng 2</span>
-            <small>Dolby 7.1</small>
-          </div>
-          <div class="room-btn" data-room="room3" onclick="selectRoom('room3')">
-            <span>Phòng 3</span>
-            <small>VIP 132 ghế</small>
-          </div>
-          <div class="room-btn active" data-room="room4" onclick="selectRoom('room4')">
-            <span>Phòng 4</span>
-            <small>VIP 136 ghế</small>
-          </div>
+        <div class="panel-title">
+          <span class="step-pill">1</span>
+          Chọn suất chiếu (Chỉ hiện từ suất đang chiếu về sau)
+        </div>
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span id="hiddenPastBadge" style="font-size:11.5px; color:var(--muted);"></span>
+          <button type="button" class="btn-sm" onclick="refreshShowtimes()">↻ Tải lại lịch</button>
+          <button type="button" class="btn-sm" id="manualToggleBtn" onclick="toggleManualDrawer()">⚙ Nhập thủ công</button>
         </div>
       </div>
 
-      <!-- 2. NGÀY & GIỜ (CHUẨN 24H) -->
-      <div class="row-2">
-        <div class="form-group">
-          <label for="dateInput">2. Ngày chiếu</label>
-          <input type="date" id="dateInput" onchange="onDateChanged()">
+      <div class="showtime-toolbar">
+        <div class="pill-group">
+          <button type="button" class="filter-pill active" id="btnToday" onclick="setQuickDate(0)">Hôm nay</button>
+          <button type="button" class="filter-pill" id="btnTomorrow" onclick="setQuickDate(1)">Ngày mai</button>
+          <input type="date" id="dateInput" onchange="onDateChanged()" style="width:auto; padding:5px 9px; font-size:12px;">
         </div>
-        <div class="form-group">
-          <label for="timeInput">3. Giờ chiếu (24h)</label>
-          <input type="time" id="timeInput" value="19:00" onchange="onTimeChanged()">
-        </div>
-      </div>
-
-      <!-- 3. CHỌN PHIM CHIẾU (KÈM POSTER TMDB CHÍNH THỨC) -->
-      <div class="form-group">
-        <label for="movieSelect">4. Phim chiếu <small id="movieRuntimeBadge">Thời lượng: 120 phút</small></label>
-        <div class="movie-box">
-          <img id="moviePosterPreview" class="movie-poster-preview" src="https://image.tmdb.org/t/p/w200/lnaGK9y2Dw1cwRz8e7X5plvYVdI.jpg" alt="Poster">
-          <div class="movie-inputs">
-            <select id="movieSelect" onchange="onMovieDropdownChanged()"></select>
-            <input type="text" id="movieInput" value="Chiến Binh Đường Phố" placeholder="Hoặc gõ tên phim tùy ý..." oninput="onCustomMovieInput()">
-          </div>
+        <div class="pill-group" id="roomFilterTabs">
+          <button type="button" class="filter-pill active" data-room-filter="all" onclick="setRoomFilter('all')">
+            Tất cả phòng <span class="cnt" id="cntAllShows">0</span>
+          </button>
         </div>
       </div>
 
-      <!-- 4. SƠ ĐỒ GHẾ 2D TRỰC QUAN & Ô NHẬP TEXT ĐỒNG BỘ 2 CHIỀU -->
-      <div class="form-group">
-        <label id="seatMapTitleLabel">
-          5. Chọn ghế (Click chuột hoặc gõ text bên dưới)
-          <small id="selectedCountBadge">Đã chọn: 2 ghế (G05, G06)</small>
-        </label>
-
-        <div class="seatmap-container">
-          <div class="screen-bar">MÀN HÌNH CHIẾU PHIM (SCREEN)</div>
-          
-          <div class="seatmap-grid" id="seatGrid">
-            <!-- Dynamic seats generated by JS -->
-          </div>
-
-          <div class="seatmap-legend">
-            <div class="legend-item"><div class="legend-box" style="background:#1E293B;"></div> Ghế trống</div>
-            <div class="legend-item"><div class="legend-box" style="background:#0284C7;"></div> Ghế đang chọn</div>
-          </div>
-        </div>
-
-        <!-- Ô nhập chữ đồng bộ 2 chiều -->
-        <input type="text" id="seatsInput" value="G05, G06" oninput="onSeatsTextInput()" placeholder="VD: G05, G06, H05, H06 (gõ text hoặc click chuột)" style="font-family:monospace; font-weight:700; color:#38BDF8;">
-        
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-top:4px; flex-wrap:wrap; gap:6px;">
-          <div class="chips-wrap">
-            <span class="chip" onclick="selectRow('A')">Hàng A</span>
-            <span class="chip" onclick="selectRow('B')">Hàng B</span>
-            <span class="chip" onclick="selectRow('G')">Hàng G</span>
-            <span class="chip" onclick="selectRandom(5)">5 ghế ngẫu nhiên</span>
-            <span class="chip" onclick="selectRandom(10)">10 ghế ngẫu nhiên</span>
-          </div>
-          <button type="button" class="btn-sm" onclick="clearAllSeats()" style="color:#F87171;">Xóa chọn</button>
-        </div>
+      <div id="showtimeListWrap">
+        <div class="showtime-empty">⏳ Đang tải danh sách suất chiếu đang chiếu & sắp chiếu từ Server AI...</div>
       </div>
 
-      <!-- ACTION BUTTON: TẠO TẤT CẢ VÉ CÙNG LÚC -->
-      <button class="btn btn-primary" onclick="generateQRCodes()" style="width: 100%; font-size: 15px; padding: 14px;">
-        TẠO TẤT CẢ MÃ VÉ QR NGAY BÂY GIỜ
-      </button>
-      <div id="createStatusMsg" style="font-size:13px; text-align:center; font-weight:700; min-height:22px; padding:4px 0; transition:all 0.3s;"></div>
-
-      <!-- SYNC TO SERVER AI (TUỲ CHỌN) -->
-      <button class="btn btn-outline" onclick="syncDirectToServer()" style="width: 100%; font-size: 12px; padding: 10px;">
-        Đồng bộ danh sách vé này lên Server AI (Cổng 8000)
-      </button>
-      <div id="syncStatus" style="font-size:12px; text-align:center; font-weight:700; display:none;"></div>
+      <!-- Drawer nhập thủ công (ẩn mặc định, dùng khi Server offline hoặc test giờ tự do) -->
+      <div class="manual-drawer" id="manualDrawer">
+        <div class="form-field">
+          <label for="manualRoomSelect">Phòng chiếu</label>
+          <select id="manualRoomSelect" onchange="applyManualOverride()">
+            <option value="room1">Phòng chiếu số 1</option>
+            <option value="room2">Phòng chiếu số 2</option>
+            <option value="room3">Phòng chiếu số 3</option>
+            <option value="room4">Phòng chiếu số 4</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label for="timeInput">Giờ chiếu (24h)</label>
+          <input type="time" id="timeInput" value="19:00" onchange="applyManualOverride()">
+        </div>
+        <div class="form-field">
+          <label for="movieSelect">Chọn phim</label>
+          <select id="movieSelect" onchange="onMovieDropdownChanged()"></select>
+        </div>
+        <div class="form-field">
+          <label for="movieInput">Hoặc gõ tên phim</label>
+          <input type="text" id="movieInput" value="Chiến Binh Đường Phố" oninput="applyManualOverride()">
+        </div>
+      </div>
     </div>
 
-    <!-- RIGHT: OUTPUT TICKETS -->
-    <div class="output-area">
+    <!-- BƯỚC 2: SƠ ĐỒ GHẾ GÓC CAMERA HỒNG NGOẠI + BẢNG TÓM TẮT & TẠO VÉ -->
+    <div class="studio-grid">
+      <!-- LEFT: SƠ ĐỒ HIỆU CHUẨN CAMERA HỒNG NGOẠI -->
+      <div class="panel ir-stage-wrapper" id="irStageWrapper">
+        <div class="panel-header" style="padding-bottom:10px;">
+          <div class="panel-title">
+            <span class="step-pill">2</span>
+            <span id="seatMapTitleLabel">Chọn ghế trên sơ đồ Camera Hồng Ngoại</span>
+          </div>
+          <div class="map-tools-right">
+            <div class="view-tabs">
+              <button type="button" class="view-tab active" id="tabIrCam" onclick="setSeatViewMode('ir')">📹 Camera Hồng Ngoại</button>
+              <button type="button" class="view-tab" id="tabGridCam" onclick="setSeatViewMode('grid_cam')">🪑 2D Góc Camera</button>
+              <button type="button" class="view-tab" id="tabGridAud" onclick="setSeatViewMode('grid_aud')">🎬 2D Góc Khán giả</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="map-toolbar">
+          <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
+            <input type="file" id="cctvOverlayInput" accept="image/*" style="display:none;" onchange="onCctvOverlayFile(event)">
+            <button type="button" class="btn-sm accent" onclick="document.getElementById('cctvOverlayInput').click()" title="Tải hoặc kéo thả ảnh CCTV bạn đang test lên làm nền để chấm đúng ghế có người ngồi!">
+              📷 Phủ ảnh CCTV đang test
+            </button>
+            <button type="button" class="btn-sm" id="btnResetBg" style="display:none;" onclick="resetCustomCctvBg()">
+              ↺ Về ảnh phòng gốc
+            </button>
+            <span id="customBgLabel" style="font-size:11px; color:#34D399; font-weight:700;"></span>
+          </div>
+          <div class="map-tools-right">
+            <label class="opacity-ctrl" title="Chỉnh độ đậm nền các ô ghế chưa chọn">
+              Độ đậm sơ đồ
+              <input type="range" id="polyOpacitySlider" min="15" max="100" value="75" oninput="onPolyOpacityChange(this.value)">
+            </label>
+            <label class="opacity-ctrl" title="Chỉnh độ đậm màu tô trên ghế đã chọn">
+              Độ đậm dấu
+              <input type="range" id="markOpacitySlider" min="0" max="100" value="90" oninput="onMarkOpacityChange(this.value)">
+              <span class="mark-opacity-value" id="markOpacityValue" aria-hidden="true">90%</span>
+            </label>
+            <button type="button" class="btn-sm" id="btnToggleLabels" onclick="toggleSeatLabels()">Ẩn/Hiện mã ghế</button>
+            <button type="button" class="btn-sm" id="btnExpandMap" onclick="toggleExpandMap()">⛶ Phóng to</button>
+            <button type="button" class="btn-sm danger" id="btnClearSeatMarks" onclick="clearAllSeats()" disabled>Bỏ đánh dấu tất cả</button>
+            <button type="button" class="btn-sm accent" id="btnDownloadMarkedCctv" onclick="downloadMarkedCctv()" title="Phủ ảnh CCTV và chọn ghế để tải ảnh PNG" disabled>Tải ảnh đã đánh dấu</button>
+          </div>
+        </div>
+        <div class="cctv-export-status" id="cctvExportStatus" role="status"></div>
+
+        <!-- VIEW A: SƠ ĐỒ HIỆU CHUẨN CAMERA HỒNG NGOẠI (1920x1080 SVG OVERLAY) -->
+        <div class="ir-stage" id="irStage">
+          <img id="irBgImage" class="ir-bg-img" alt="Camera hồng ngoại phòng chiếu">
+          <svg id="irSvgOverlay" class="ir-svg" viewBox="0 0 1920 1080" preserveAspectRatio="none"></svg>
+          <div class="ir-hud-top">
+            <div class="ir-hud-pill ir-hud-hover" id="irHoverHud">Ghế G05</div>
+          </div>
+        </div>
+
+        <!-- VIEW B/C: LƯỚI 2D (GÓC CAMERA HOẶC GÓC KHÁN GIẢ) -->
+        <div class="grid2d-container" id="grid2dContainer">
+          <div class="screen-bar" id="gridScreenTop">MÀN HÌNH CHIẾU PHIM (SCREEN)</div>
+          <div class="seatmap-grid" id="seatGrid"></div>
+          <div class="screen-bar bottom-screen" id="gridScreenBottom" style="display:none;">MÀN HÌNH CHIẾU / VỊ TRÍ CAMERA (HÀNG A GẦN NHẤT)</div>
+        </div>
+
+        <div class="ir-direction-bar">
+          <span>⬆ Phía trên ảnh: <strong>Hàng cuối rạp (K, L / J — xa camera)</strong></span>
+          <span>⬇ Phía dưới ảnh: <strong>Hàng đầu A (gần màn hình & camera) · Số ghế tăng từ Trái → Phải</strong></span>
+        </div>
+
+        <div class="seatmap-legend">
+          <div class="legend-item"><div class="legend-box" style="background:rgba(16,185,129,0.28); border-color:#34D399;"></div> Thường</div>
+          <div class="legend-item"><div class="legend-box" style="background:rgba(245,158,11,0.32); border-color:#FBBF24;"></div> VIP</div>
+          <div class="legend-item"><div class="legend-box" style="background:rgba(236,72,153,0.32); border-color:#F472B6;"></div> Ghế đôi</div>
+          <div class="legend-item"><div class="legend-box" style="background:rgba(14,165,233,0.82); border-color:#7DD3FC;"></div> Đang chọn tạo QR</div>
+          <div class="legend-item"><div class="legend-box" style="background:rgba(139,92,246,0.45); border-color:#C4B5FD; border-style:dashed;"></div> Đã có vé trên Server</div>
+          <div class="legend-item"><div class="legend-box" style="background:rgba(239,68,68,0.35); border-color:#F87171;"></div> Bảo trì</div>
+        </div>
+      </div>
+
+      <!-- RIGHT: TÓM TẮT SUẤT CHIẾU & TẠO VÉ -->
+      <div class="panel" style="position:sticky; top:14px;">
+        <div class="panel-header" style="padding-bottom:10px;">
+          <div class="panel-title">
+            <span class="step-pill">3</span>
+            Xác nhận & Tạo mã QR
+          </div>
+          <span id="selectedCountBadge" style="font-size:12px; font-weight:800; color:#38BDF8;">0 ghế</span>
+        </div>
+
+        <!-- Tóm tắt suất đang chọn -->
+        <div class="summary-card">
+          <img id="moviePosterPreview" class="summary-poster" src="https://image.tmdb.org/t/p/w200/lnaGK9y2Dw1cwRz8e7X5plvYVdI.jpg" alt="Poster">
+          <div class="summary-info">
+            <div class="summary-title" id="summaryMovieTitle">Chưa chọn suất chiếu</div>
+            <div class="summary-sub" id="summaryRoomTime">Chọn 1 suất ở Bước 1</div>
+            <div class="summary-chips">
+              <span class="st-room-tag" id="summaryRoomBadge">--</span>
+              <span class="st-status upcoming" id="summaryStatusBadge">--</span>
+              <span class="st-ticket-tag" style="font-size:11px;" id="summaryBookedBadge"></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Đếm hạng ghế -->
+        <div class="tier-breakdown">
+          <div class="tier-stat">
+            <div class="val" id="cntTierStd" style="color:#34D399;">0</div>
+            <div class="lbl">Thường</div>
+          </div>
+          <div class="tier-stat">
+            <div class="val" id="cntTierVip" style="color:#FBBF24;">0</div>
+            <div class="lbl">VIP</div>
+          </div>
+          <div class="tier-stat">
+            <div class="val" id="cntTierCouple" style="color:#F472B6;">0</div>
+            <div class="lbl">Ghế đôi</div>
+          </div>
+        </div>
+
+        <!-- Ô nhập ghế đồng bộ 2 chiều -->
+        <div class="form-field">
+          <label for="seatsInput" style="display:flex; justify-content:space-between;">
+            <span>Danh sách ghế đã chọn (đồng bộ 2 chiều)</span>
+            <button type="button" class="btn-sm danger" style="padding:2px 7px; font-size:10.5px;" onclick="clearAllSeats()">Xóa hết</button>
+          </label>
+          <input type="text" id="seatsInput" value="" oninput="onSeatsTextInput()" placeholder="Chạm ghế trên ảnh camera hoặc gõ VD: D10, E01, E02..." style="font-family:monospace; font-weight:700; color:#38BDF8; padding:9px 10px;">
+        </div>
+
+        <!-- Nút chọn nhanh -->
+        <div class="form-field">
+          <label>Chọn nhanh hàng / Ngẫu nhiên</label>
+          <div class="chips-wrap" id="quickRowChips">
+            <span class="chip" onclick="selectRow('A')">Hàng A</span>
+            <span class="chip" onclick="selectRow('E')">Hàng E</span>
+            <span class="chip" onclick="selectRow('F')">Hàng F</span>
+            <span class="chip" onclick="selectRow('G')">Hàng G</span>
+            <span class="chip" onclick="selectRow('H')">Hàng H</span>
+          </div>
+          <div class="chips-wrap" style="margin-top:4px;">
+            <span class="chip" onclick="selectRandom(5)">+ 5 ghế ngẫu nhiên</span>
+            <span class="chip" onclick="selectRandom(10)">+ 10 ghế ngẫu nhiên</span>
+            <span class="chip" onclick="selectRandom(15)">+ 15 ghế ngẫu nhiên</span>
+          </div>
+        </div>
+
+        <!-- Nút tạo QR -->
+        <button type="button" class="btn btn-primary" id="btnGenerateQr" onclick="generateQRCodes()" style="width:100%; font-size:14px; padding:13px;">
+          TẠO MÃ VÉ QR NGAY (0 VÉ)
+        </button>
+        <div id="createStatusMsg" style="font-size:12px; text-align:center; font-weight:700; min-height:18px;"></div>
+
+        <!-- Đồng bộ thẳng lên server -->
+        <button type="button" class="btn btn-outline" onclick="syncDirectToServer()" style="width:100%; font-size:12px; padding:10px;">
+          ⬆ Đồng bộ trực tiếp danh sách vé lên Server AI
+        </button>
+        <div id="syncStatus" style="font-size:11.5px; text-align:center; font-weight:700; display:none;"></div>
+      </div>
+    </div>
+
+    <!-- BƯỚC 3: KẾT QUẢ THẺ VÉ QR -->
+    <div class="output-area" id="outputSection">
       <div class="output-bar">
         <div class="output-meta">
-          <div>Tổng số vé: <strong id="totalCountDisplay">0</strong></div>
-          <div>Cổng soát: <strong id="activeRoomDisplay">Phòng 4</strong></div>
-          <div>Suất chiếu: <strong id="activeTimeDisplay">19:00</strong></div>
+          <div>Tổng số vé đã tạo: <strong id="totalCountDisplay">0</strong></div>
+          <div>Phòng chiếu: <strong id="activeRoomDisplay">--</strong></div>
+          <div>Suất chiếu: <strong id="activeTimeDisplay">--</strong></div>
         </div>
-        <div style="display:flex; gap:8px;">
-          <button class="btn btn-outline btn-sm" onclick="window.print()">
-            In vé / PDF
-          </button>
-          <button class="btn btn-outline btn-sm" onclick="copyAllJSON()">
-            Copy JSON tất cả vé
-          </button>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="btn-sm" onclick="window.print()">🖨 In vé / PDF</button>
+          <button type="button" class="btn-sm" onclick="copyAllJSON()">📋 Copy JSON tất cả vé</button>
         </div>
       </div>
 
       <div class="tickets-grid" id="ticketsContainer">
-        <!-- Rendered tickets will appear here -->
+        <div class="showtime-empty" style="grid-column:1/-1;">
+          Chọn ghế trực tiếp trên sơ đồ Camera Hồng Ngoại ở trên rồi bấm <strong>TẠO MÃ VÉ QR NGAY</strong> để sinh thẻ vé ký số HMAC-SHA256.
+        </div>
       </div>
     </div>
   </div>
@@ -801,302 +1412,1122 @@
 
   <!-- APPLICATION LOGIC -->
   <script>
-    // ROOM CONFIGS
-    const ROOMS = {
-      room1: { name: 'Phòng Chiếu 1', desc: 'Standard 2D · Âm thanh vòm', defaultMovieId: 26 },
-      room2: { name: 'Phòng Chiếu 2', desc: 'Dolby 7.1 · Màn chiếu bạc', defaultMovieId: 5 },
-      room3: { name: 'Phòng Chiếu 3', desc: 'Ghế Da VIP · Không gian rộng', defaultMovieId: 2 },
-      room4: { name: 'Phòng Chiếu 4', desc: 'VIP Cinema · Màn hình IMAX', defaultMovieId: 24 }
+    // =========================================================================
+    // CONFIG & STATE
+    // =========================================================================
+    const DEFAULT_POSTER = 'https://image.tmdb.org/t/p/w200/lnaGK9y2Dw1cwRz8e7X5plvYVdI.jpg';
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+
+    let API_BASE = (window.location.protocol === 'http:' || window.location.protocol === 'https:')
+      ? window.location.origin
+      : (localStorage.getItem('cinesight_qr_api_base') || 'http://127.0.0.1:8000');
+
+    let ROOMS = {
+      room1: { id: 'room1', name: 'Phòng chiếu số 1', screen_type: '2D Standard', total_seats: 136 },
+      room2: { id: 'room2', name: 'Phòng chiếu số 2', screen_type: 'Dolby 7.1', total_seats: 136 },
+      room3: { id: 'room3', name: 'Phòng chiếu số 3', screen_type: 'VIP 132 ghế', total_seats: 132 },
+      room4: { id: 'room4', name: 'Phòng chiếu số 4', screen_type: 'VIP 136 ghế', total_seats: 136 }
     };
 
-    // BUILT-IN MOVIES CATALOG WITH TMDB POSTER PATHS (Từ CSDL cinesight.db)
-    const MOVIES_CATALOG = [
-      { id: 24, title_vi: "Chiến Binh Đường Phố", title_original: "Street Fighter", runtime_min: 120, poster_path: "/lnaGK9y2Dw1cwRz8e7X5plvYVdI.jpg" },
-      { id: 1, title_vi: "Kẻ Hủy Diệt 2: Ngày Phán Xét", title_original: "Terminator 2: Judgment Day", runtime_min: 137, poster_path: "/5M0j0B18abtBI5a4LgvfdApUtFz.jpg" },
-      { id: 2, title_vi: "Vùng Đất Linh Hồn", title_original: "Spirited Away", runtime_min: 125, poster_path: "/39wmItIWsg5sZMyRUHLkWBcuVCM.jpg" },
-      { id: 3, title_vi: "Kỵ Sĩ Bóng Đêm", title_original: "The Dark Knight", runtime_min: 152, poster_path: "/qJ2tW6WMUDux911r6m7haRef0WH.jpg" },
-      { id: 4, title_vi: "Kẻ Đánh Cắp Giấc Mơ", title_original: "Inception", runtime_min: 148, poster_path: "/oYuLEt3zVCKq57qu2F8dT7NIa6f.jpg" },
-      { id: 5, title_vi: "Ám Ảnh Kinh Hoàng", title_original: "The Conjuring", runtime_min: 112, poster_path: "/wVYREutTvI2tmxr6ujrHT704wGF.jpg" },
-      { id: 6, title_vi: "Hố Đen Tử Thần", title_original: "Interstellar", runtime_min: 169, poster_path: "/gEU2QniE6E77NI6lCU6MxlNBvIx.jpg" },
-      { id: 7, title_vi: "Những Kẻ Khờ Mộng Mơ", title_original: "La La Land", runtime_min: 128, poster_path: "/uDO8zWDhfWwoFdKS4fzkVJb0Rf0.jpg" },
-      { id: 8, title_vi: "Ký Sinh Trùng", title_original: "Parasite", runtime_min: 132, poster_path: "/7IiTTgloJzvGI1TAYymCfbfl3vT.jpg" },
-      { id: 25, title_vi: "Cá Voi Nuốt Chửng", title_original: "Whalefall", runtime_min: 106, poster_path: "/t644ur9Yj3ypD2r4y82c5GssPj3.jpg" },
-      { id: 26, title_vi: "Ngọn Đồi Hoa Hồng Anh", title_original: "From Up on Poppy Hill", runtime_min: 91, poster_path: "/4tw1Q0Hpvvac55jwz213DCI4LUQ.jpg" },
-      { id: 27, title_vi: "Shaun the Sheep: Quái Lạ Ghé Nhà", title_original: "Farmageddon", runtime_min: 81, poster_path: "/4XDUPhEjxLRyCUU5uB4XgE6kOBE.jpg" }
+    const FALLBACK_MOVIES = [
+      { id: 24, title_vi: "Chiến Binh Đường Phố", runtime_min: 120, poster_path: "/lnaGK9y2Dw1cwRz8e7X5plvYVdI.jpg" },
+      { id: 1, title_vi: "Kẻ Hủy Diệt 2: Ngày Phán Xét", runtime_min: 137, poster_path: "/5M0j0B18abtBI5a4LgvfdApUtFz.jpg" },
+      { id: 2, title_vi: "Vùng Đất Linh Hồn", runtime_min: 125, poster_path: "/39wmItIWsg5sZMyRUHLkWBcuVCM.jpg" },
+      { id: 3, title_vi: "Kỵ Sĩ Bóng Đêm", runtime_min: 152, poster_path: "/qJ2tW6WMUDux911r6m7haRef0WH.jpg" },
+      { id: 4, title_vi: "Kẻ Đánh Cắp Giấc Mơ", runtime_min: 148, poster_path: "/oYuLEt3zVCKq57qu2F8dT7NIa6f.jpg" },
+      { id: 5, title_vi: "Ám Ảnh Kinh Hoàng", runtime_min: 112, poster_path: "/wVYREutTvI2tmxr6ujrHT704wGF.jpg" },
+      { id: 6, title_vi: "Hố Đen Tử Thần", runtime_min: 169, poster_path: "/gEU2QniE6E77NI6lCU6MxlNBvIx.jpg" },
+      { id: 8, title_vi: "Ký Sinh Trùng", runtime_min: 132, poster_path: "/7IiTTgloJzvGI1TAYymCfbfl3vT.jpg" }
     ];
 
-    let selectedRoom = 'room4';
-    let selectedSeats = new Set(['G05', 'G06']);
-    let currentPosterUrl = 'https://image.tmdb.org/t/p/w200/lnaGK9y2Dw1cwRz8e7X5plvYVdI.jpg';
+    let serverOnline = false;
+    let allDayShowtimes = [];
+    let visibleShowtimes = [];
+    let roomFilter = 'all';
+    let selectedDate = '';
+    let activeShowtime = null; // Real showtime object from API or manual override
+
+    let selectedRoom = 'room1';
+    let selectedSeats = new Set();
+    let currentPosterUrl = DEFAULT_POSTER;
     let generatedTicketsData = [];
 
-    // REAL-TIME CLOCK
+    // Seat & IR Map state
+    let seatViewMode = 'ir'; // 'ir' | 'grid_cam' | 'grid_aud'
+    let currentRoomSeatsData = null; // response of /api/v1/rooms/{id}/seats
+    let currentPolygons = {};        // { seatId: [[x,y],...] }
+    let currentSeatMetaMap = new Map(); // seatId -> detail obj
+    let polyOpacity = 0.75;
+    let markOpacity = 0.9;
+    let showSeatLabels = true;
+    let customCctvBgUrl = null;
+    let customCctvBgName = '';
+    let exportingMarkedCctv = false;
+
+    // Pointer brush selection state
+    let isBrushing = false;
+    let brushMode = 'add'; // 'add' | 'remove'
+
+    // =========================================================================
+    // HELPERS: DATE / TIME / NETWORK
+    // =========================================================================
+    function formatLocalDate(d) {
+      const yyyy = d.getFullYear();
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const dd = String(d.getDate()).padStart(2, '0');
+      return `${yyyy}-${mm}-${dd}`;
+    }
+
+    function getTodayStr() {
+      return formatLocalDate(new Date());
+    }
+
+    function getOffsetDateStr(days) {
+      const d = new Date();
+      d.setDate(d.getDate() + days);
+      return formatLocalDate(d);
+    }
+
+    function apiHeaders(extra = {}) {
+      return Object.assign({ 'ngrok-skip-browser-warning': 'true' }, extra);
+    }
+
+    function resolvePosterUrl(posterPath) {
+      if (!posterPath) return DEFAULT_POSTER;
+      if (/^https?:\/\//i.test(posterPath)) return posterPath;
+      return `https://image.tmdb.org/t/p/w200${posterPath.startsWith('/') ? '' : '/'}${posterPath}`;
+    }
+
+    function escapeHtml(s) {
+      return String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function parseIsoMs(isoStr, fallbackDate, fallbackHHMM) {
+      if (isoStr) {
+        const ms = Date.parse(isoStr);
+        if (!Number.isNaN(ms)) return ms;
+      }
+      if (fallbackDate && fallbackHHMM) {
+        const ms = Date.parse(`${fallbackDate}T${fallbackHHMM}:00+07:00`);
+        if (!Number.isNaN(ms)) return ms;
+      }
+      return NaN;
+    }
+
     function updateClock() {
       const now = new Date();
       const h = String(now.getHours()).padStart(2, '0');
       const m = String(now.getMinutes()).padStart(2, '0');
       const s = String(now.getSeconds()).padStart(2, '0');
-      document.getElementById('liveClock').innerText = `${h}:${m}:${s} (UTC+7)`;
+      const el = document.getElementById('liveClock');
+      if (el) el.innerText = `${h}:${m}:${s} (UTC+7)`;
     }
     setInterval(updateClock, 1000);
     updateClock();
 
-    // 1. DATE SETUP
-    function initDateConstraints() {
-      const today = new Date();
-      const yyyy = today.getFullYear();
-      const mm = String(today.getMonth() + 1).padStart(2, '0');
-      const dd = String(today.getDate()).padStart(2, '0');
-      const todayStr = `${yyyy}-${mm}-${dd}`;
+    function setServerBadge(online, msg) {
+      serverOnline = online;
+      const badge = document.getElementById('serverStatusBadge');
+      if (!badge) return;
+      badge.className = 'badge ' + (online ? 'green' : 'offline');
+      badge.innerText = msg || (online ? '● Đã kết nối Server AI' : '● Ngoại tuyến (Chế độ thủ công)');
+    }
 
+    function applyApiBase() {
+      const val = (document.getElementById('apiBaseInput').value || '').trim().replace(/\/+$/, '');
+      if (!val) return;
+      API_BASE = val;
+      try { localStorage.setItem('cinesight_qr_api_base', API_BASE); } catch (_) {}
+      bootstrapFromServer();
+    }
+
+    // =========================================================================
+    // STEP 1: LOAD ROOMS, MOVIES & SHOWTIMES (CHỈ TỪ SUẤT ĐANG CHIẾU VỀ SAU)
+    // =========================================================================
+    function initDateConstraints() {
+      const todayStr = getTodayStr();
       const dateEl = document.getElementById('dateInput');
       dateEl.min = todayStr;
-      if (!dateEl.value || dateEl.value < todayStr) {
-        dateEl.value = todayStr;
-      }
+      selectedDate = todayStr;
+      dateEl.value = todayStr;
+      updateQuickDatePills();
+    }
+
+    function updateQuickDatePills() {
+      const todayStr = getTodayStr();
+      const tomorrowStr = getOffsetDateStr(1);
+      document.getElementById('btnToday').classList.toggle('active', selectedDate === todayStr);
+      document.getElementById('btnTomorrow').classList.toggle('active', selectedDate === tomorrowStr);
+    }
+
+    function setQuickDate(offsetDays) {
+      const dStr = getOffsetDateStr(offsetDays);
+      selectedDate = dStr;
+      document.getElementById('dateInput').value = dStr;
+      updateQuickDatePills();
+      refreshShowtimes();
     }
 
     function onDateChanged() {
       const dateEl = document.getElementById('dateInput');
-      const todayStr = new Date().toISOString().split('T')[0];
-      if (dateEl.value < todayStr) {
-        alert('Lưu ý: Không thể tạo vé cho các ngày trong quá khứ! Đã tự động đặt về ngày hôm nay.');
+      const todayStr = getTodayStr();
+      if (!dateEl.value || dateEl.value < todayStr) {
+        alert('Không thể tạo vé cho ngày trong quá khứ! Đã tự động đặt về hôm nay.');
         dateEl.value = todayStr;
       }
+      selectedDate = dateEl.value;
+      updateQuickDatePills();
+      refreshShowtimes();
     }
 
-    // 2. ROOM SELECTION
-    function selectRoom(rId) {
-      selectedRoom = rId;
-      document.querySelectorAll('.room-btn').forEach(b => {
-        b.classList.toggle('active', b.getAttribute('data-room') === rId);
+    function setRoomFilter(rId) {
+      roomFilter = rId;
+      document.querySelectorAll('#roomFilterTabs .filter-pill').forEach(btn => {
+        btn.classList.toggle('active', btn.getAttribute('data-room-filter') === rId);
       });
-      document.getElementById('roomBadgeDesc').innerText = `${ROOMS[rId].name}: ${ROOMS[rId].desc}`;
-      document.getElementById('activeRoomDisplay').innerText = ROOMS[rId].name;
-      
-      // Auto select default movie for room
-      const defMovieId = ROOMS[rId].defaultMovieId;
-      const selectEl = document.getElementById('movieSelect');
-      if (selectEl && defMovieId) {
-        selectEl.value = defMovieId;
-        onMovieDropdownChanged();
+      renderShowtimeCards();
+    }
+
+    async function loadRoomsFromServer() {
+      try {
+        const res = await fetch(`${API_BASE}/api/v1/rooms`, { headers: apiHeaders() });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const list = data.rooms || [];
+        if (list.length > 0) {
+          const nextRooms = {};
+          const manualSel = document.getElementById('manualRoomSelect');
+          manualSel.innerHTML = '';
+          list.forEach(r => {
+            const rid = r.room_id || r.id;
+            if (!rid) return;
+            nextRooms[rid] = {
+              id: rid,
+              name: r.name || rid,
+              screen_type: r.screen_type || '2D Standard',
+              total_seats: r.total_seats || (rid === 'room3' ? 132 : 136),
+              status: r.status || 'active'
+            };
+            const opt = document.createElement('option');
+            opt.value = rid;
+            opt.innerText = `${nextRooms[rid].name} (${nextRooms[rid].total_seats} ghế)`;
+            manualSel.appendChild(opt);
+          });
+          ROOMS = nextRooms;
+        }
+        setServerBadge(true, '● Đã kết nối Server AI');
+      } catch (err) {
+        setServerBadge(false, '● Chưa nối được Server AI');
       }
-      buildSeatMap();
     }
 
-    // 3. TIME PRESETS (24H EXACT)
-    function applyPresetTime(timeStr) {
-      document.getElementById('timeInput').value = timeStr;
-      document.querySelectorAll('.time-groups .chip').forEach(c => {
-        if (c.innerText.startsWith(timeStr)) c.classList.add('active');
-        else if (c.innerText.includes(':')) c.classList.remove('active');
-      });
-      onTimeChanged();
-    }
-
-    function onTimeChanged() {
-      const t = document.getElementById('timeInput').value;
-      document.getElementById('activeTimeDisplay').innerText = t || '19:00';
-    }
-
-    // 4. MOVIE DROPDOWN & POSTER BINDING
-    function initMoviesDropdown() {
+    async function initMoviesDropdown() {
       const selectEl = document.getElementById('movieSelect');
-      selectEl.innerHTML = '';
-      MOVIES_CATALOG.forEach(m => {
-        const opt = document.createElement('option');
-        opt.value = m.id;
-        opt.innerText = `${m.title_vi} (${m.runtime_min}p)`;
-        selectEl.appendChild(opt);
-      });
-      selectEl.value = 24; // Default Street Fighter
-      onMovieDropdownChanged();
-
-      // Try fetching newest movies from local AI server if online
-      fetch('http://127.0.0.1:8000/api/v1/movies')
-        .then(res => res.json())
-        .then(data => {
-          if (data && data.movies && data.movies.length > 0) {
-            selectEl.innerHTML = '';
-            data.movies.forEach(m => {
-              const opt = document.createElement('option');
-              opt.value = m.id;
-              opt.innerText = `${m.title_vi} (${m.runtime_min}p)`;
-              opt.dataset.poster = m.poster_path || '';
-              opt.dataset.runtime = m.runtime_min || 120;
-              opt.dataset.title = m.title_vi;
-              selectEl.appendChild(opt);
-            });
-            selectEl.value = data.movies[0].id;
-            onMovieDropdownChanged();
-          }
-        })
-        .catch(() => {
-          // Silent fallback to MOVIES_CATALOG
+      const fillOptions = (movies) => {
+        selectEl.innerHTML = '';
+        movies.forEach(m => {
+          const opt = document.createElement('option');
+          opt.value = m.id;
+          const title = m.effective_title || m.title || m.title_vi || m.title_original || 'Phim';
+          const rt = m.effective_runtime || m.runtime_min || 120;
+          opt.innerText = `${title} (${rt}p)`;
+          opt.dataset.poster = m.poster_path || '';
+          opt.dataset.runtime = rt;
+          opt.dataset.title = title;
+          selectEl.appendChild(opt);
         });
+      };
+      fillOptions(FALLBACK_MOVIES);
+      try {
+        const res = await fetch(`${API_BASE}/api/v1/movies?active_only=true`, { headers: apiHeaders() });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && Array.isArray(data.movies) && data.movies.length > 0) {
+            fillOptions(data.movies);
+          }
+        }
+      } catch (_) {}
+    }
+
+    async function refreshShowtimes(preserveSelection = false) {
+      const wrap = document.getElementById('showtimeListWrap');
+      if (!preserveSelection) {
+        wrap.innerHTML = '<div class="showtime-empty">⏳ Đang tải lịch chiếu từ Server AI...</div>';
+      }
+      try {
+        const res = await fetch(`${API_BASE}/api/v1/showtimes?date=${encodeURIComponent(selectedDate)}`, {
+          headers: apiHeaders()
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        allDayShowtimes = Array.isArray(data.showtimes) ? data.showtimes : [];
+        setServerBadge(true, '● Đã kết nối Server AI');
+        computeAndRenderShowtimes(preserveSelection);
+      } catch (err) {
+        setServerBadge(false, '● Ngoại tuyến — dùng Nhập thủ công');
+        allDayShowtimes = [];
+        visibleShowtimes = [];
+        document.getElementById('hiddenPastBadge').innerText = '';
+        wrap.innerHTML = `
+          <div class="showtime-empty">
+            <div>Không kết nối được tới <code>${escapeHtml(API_BASE)}</code>. Hãy bật <strong>AI Service (cổng 8000)</strong> hoặc bật chế độ <strong>Nhập thủ công</strong>.</div>
+            <div style="display:flex; gap:8px;">
+              <button type="button" class="btn-sm accent" onclick="bootstrapFromServer()">↻ Thử kết nối lại</button>
+              <button type="button" class="btn-sm" onclick="toggleManualDrawer(true)">⚙ Mở nhập thủ công</button>
+            </div>
+          </div>
+        `;
+        if (!activeShowtime) {
+          toggleManualDrawer(true);
+          applyManualOverride();
+        }
+      }
+    }
+
+    function computeAndRenderShowtimes(preserveSelection = false) {
+      const nowMs = Date.now();
+      let hiddenPastCount = 0;
+      const filtered = [];
+
+      allDayShowtimes.forEach(s => {
+        if (s.status && s.status !== 'scheduled') return;
+        const startMs = parseIsoMs(s.start_at, s.date || selectedDate, s.start_time);
+        let endMs = parseIsoMs(s.end_at, s.date || selectedDate, s.end_time);
+        if (Number.isNaN(endMs) || endMs <= startMs) {
+          endMs = startMs + (Number(s.duration_minutes || 110) * 60000);
+        }
+
+        // QUY TẮC CỐT LÕI: Chỉ giữ lại các suất TỪ SUẤT ĐANG CHIẾU VỀ SAU (endMs > nowMs)
+        if (!Number.isNaN(endMs) && endMs <= nowMs) {
+          hiddenPastCount++;
+          return;
+        }
+
+        let phase = 'upcoming';
+        let statusText = 'Sắp chiếu';
+        let statusClass = 'upcoming';
+
+        if (!Number.isNaN(startMs) && startMs <= nowMs && nowMs < endMs) {
+          phase = 'live';
+          const minsLeft = Math.max(1, Math.ceil((endMs - nowMs) / 60000));
+          statusText = `ĐANG CHIẾU · còn ${minsLeft}p`;
+          statusClass = 'live';
+        } else if (!Number.isNaN(startMs) && startMs > nowMs) {
+          const minsUntil = Math.max(1, Math.ceil((startMs - nowMs) / 60000));
+          if (minsUntil <= 30) {
+            statusText = `Vào rạp sau ${minsUntil}p`;
+            statusClass = 'soon';
+          } else if (minsUntil < 120) {
+            statusText = `Sau ${minsUntil} phút`;
+            statusClass = 'upcoming';
+          } else {
+            const hrs = Math.floor(minsUntil / 60);
+            const rem = minsUntil % 60;
+            statusText = rem > 0 ? `Sau ${hrs}g${rem}p` : `Sau ${hrs} giờ`;
+            statusClass = 'upcoming';
+          }
+        }
+
+        filtered.push(Object.assign({}, s, {
+          _startMs: startMs,
+          _endMs: endMs,
+          _phase: phase,
+          _statusText: statusText,
+          _statusClass: statusClass
+        }));
+      });
+
+      // Sắp xếp: Suất ĐANG CHIẾU lên đầu (theo Phòng 1..4), sau đó các suất SẮP CHIẾU theo giờ tăng dần
+      filtered.sort((a, b) => {
+        if (a._phase !== b._phase) return a._phase === 'live' ? -1 : 1;
+        if (a._phase === 'live') return (a.room_id || '').localeCompare(b.room_id || '');
+        if (a._startMs !== b._startMs) return a._startMs - b._startMs;
+        return (a.room_id || '').localeCompare(b.room_id || '');
+      });
+
+      visibleShowtimes = filtered;
+
+      const hiddenBadge = document.getElementById('hiddenPastBadge');
+      if (hiddenBadge) {
+        hiddenBadge.innerText = hiddenPastCount > 0
+          ? `Đã tự động ẩn ${hiddenPastCount} suất đã chiếu xong`
+          : (selectedDate === getTodayStr() ? 'Đang hiển thị toàn bộ suất đang & sắp chiếu' : `Lịch ngày ${selectedDate}`);
+      }
+
+      rebuildRoomFilterTabs();
+      renderShowtimeCards();
+
+      // Tự động chọn suất đầu tiên (ưu tiên suất ĐANG CHIẾU) nếu chưa chọn hoặc suất cũ đã hết
+      if (visibleShowtimes.length > 0) {
+        const stillExists = preserveSelection && activeShowtime && !activeShowtime._manual
+          ? visibleShowtimes.find(x => x.room_id === activeShowtime.room_id && x.show_id === activeShowtime.show_id)
+          : null;
+
+        if (stillExists) {
+          activeShowtime = stillExists;
+          updateSummaryPanel();
+          highlightActiveShowtimeCard();
+        } else if (!preserveSelection || !activeShowtime || !activeShowtime._manual) {
+          selectShowtime(visibleShowtimes[0], { keepSeats: false });
+        }
+      }
+    }
+
+    function rebuildRoomFilterTabs() {
+      const container = document.getElementById('roomFilterTabs');
+      const counts = {};
+      visibleShowtimes.forEach(s => {
+        counts[s.room_id] = (counts[s.room_id] || 0) + 1;
+      });
+      const roomKeys = Array.from(new Set([...Object.keys(ROOMS), ...Object.keys(counts)])).sort();
+
+      let html = `
+        <button type="button" class="filter-pill ${roomFilter === 'all' ? 'active' : ''}" data-room-filter="all" onclick="setRoomFilter('all')">
+          Tất cả phòng <span class="cnt">${visibleShowtimes.length}</span>
+        </button>
+      `;
+      roomKeys.forEach(rid => {
+        const cnt = counts[rid] || 0;
+        const shortName = (ROOMS[rid]?.name || rid).replace(/^Phòng chiếu số\s*/i, 'Phòng ');
+        html += `
+          <button type="button" class="filter-pill ${roomFilter === rid ? 'active' : ''}" data-room-filter="${escapeHtml(rid)}" onclick="setRoomFilter('${escapeHtml(rid)}')">
+            ${escapeHtml(shortName)} <span class="cnt">${cnt}</span>
+          </button>
+        `;
+      });
+      container.innerHTML = html;
+    }
+
+    function renderShowtimeCards() {
+      const wrap = document.getElementById('showtimeListWrap');
+      const list = roomFilter === 'all'
+        ? visibleShowtimes
+        : visibleShowtimes.filter(s => s.room_id === roomFilter);
+
+      if (list.length === 0) {
+        const isToday = selectedDate === getTodayStr();
+        wrap.innerHTML = `
+          <div class="showtime-empty">
+            <div>
+              ${isToday
+                ? 'Không còn suất nào đang chiếu hoặc sắp chiếu cho lựa chọn này trong hôm nay.'
+                : `Chưa có suất chiếu nào được xếp cho ngày ${escapeHtml(selectedDate)}.`}
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; justify-content:center;">
+              ${roomFilter !== 'all' ? `<button type="button" class="btn-sm" onclick="setRoomFilter('all')">Xem tất cả phòng</button>` : ''}
+              ${isToday ? `<button type="button" class="btn-sm accent" onclick="setQuickDate(1)">Xem lịch Ngày mai →</button>` : ''}
+              <button type="button" class="btn-sm" onclick="toggleManualDrawer(true)">⚙ Tạo suất thủ công</button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      const grid = document.createElement('div');
+      grid.className = 'showtime-grid';
+
+      list.forEach(s => {
+        const isSelected = activeShowtime && !activeShowtime._manual
+          && activeShowtime.room_id === s.room_id && activeShowtime.show_id === s.show_id;
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = `showtime-card ${s._phase === 'live' ? 'is-live' : ''} ${isSelected ? 'active' : ''}`;
+        card.dataset.roomId = s.room_id;
+        card.dataset.showId = s.show_id;
+
+        const poster = resolvePosterUrl(s.poster_path);
+        const roomShort = (s.room_name || ROOMS[s.room_id]?.name || s.room_id).replace(/^Phòng chiếu số\s*/i, 'Phòng ');
+        const soldCnt = Number(s.sold_tickets_count || 0);
+
+        card.innerHTML = `
+          <img class="st-poster" src="${escapeHtml(poster)}" alt="Poster" onerror="this.src='${DEFAULT_POSTER}'">
+          <div class="st-body">
+            <div class="st-top-row">
+              <span class="st-time">${escapeHtml(s.start_time)} <small>– ${escapeHtml(s.end_time || '')}</small></span>
+              <span class="st-status ${s._statusClass}">
+                ${s._phase === 'live' ? '<span class="pulse-dot"></span>' : ''}${escapeHtml(s._statusText)}
+              </span>
+            </div>
+            <div class="st-movie" title="${escapeHtml(s.movie_name || s.movie_title)}">${escapeHtml(s.movie_name || s.movie_title)}</div>
+            <div class="st-meta">
+              <span class="st-room-tag">${escapeHtml(roomShort)}</span>
+              <span>${escapeHtml(s.format_type || '2D')}</span>
+              ${soldCnt > 0 ? `<span class="st-ticket-tag">• 🎫 ${soldCnt} vé</span>` : '<span>• 0 vé</span>'}
+            </div>
+          </div>
+        `;
+        card.onclick = () => selectShowtime(s, { keepSeats: false });
+        grid.appendChild(card);
+      });
+
+      wrap.innerHTML = '';
+      wrap.appendChild(grid);
+    }
+
+    function highlightActiveShowtimeCard() {
+      document.querySelectorAll('.showtime-card').forEach(el => {
+        const match = activeShowtime && !activeShowtime._manual
+          && el.dataset.roomId === activeShowtime.room_id
+          && el.dataset.showId === activeShowtime.show_id;
+        el.classList.toggle('active', Boolean(match));
+      });
+    }
+
+    async function selectShowtime(st, { keepSeats = false } = {}) {
+      const prevRoom = selectedRoom;
+      activeShowtime = st;
+      selectedRoom = st.room_id || 'room1';
+      currentPosterUrl = resolvePosterUrl(st.poster_path);
+
+      // Sync manual drawer controls silently
+      const manualRoom = document.getElementById('manualRoomSelect');
+      if (manualRoom && Array.from(manualRoom.options).some(o => o.value === selectedRoom)) {
+        manualRoom.value = selectedRoom;
+      }
+      document.getElementById('timeInput').value = st.start_time || '19:00';
+      document.getElementById('movieInput').value = st.movie_name || st.movie_title || 'CineSight Movie';
+
+      if (!keepSeats) {
+        selectedSeats.clear();
+        document.getElementById('seatsInput').value = '';
+      }
+      if (prevRoom !== selectedRoom && customCctvBgUrl) {
+        resetCustomCctvBg(false);
+      }
+
+      const syncEl = document.getElementById('syncStatus');
+      if (syncEl) syncEl.style.display = 'none';
+      const createMsg = document.getElementById('createStatusMsg');
+      if (createMsg) createMsg.innerHTML = '';
+
+      highlightActiveShowtimeCard();
+      updateSummaryPanel();
+      await loadRoomSeatsAndRenderMap();
+    }
+
+    function toggleManualDrawer(forceState) {
+      const drawer = document.getElementById('manualDrawer');
+      const btn = document.getElementById('manualToggleBtn');
+      const next = typeof forceState === 'boolean' ? forceState : !drawer.classList.contains('open');
+      drawer.classList.toggle('open', next);
+      btn.classList.toggle('accent', next);
     }
 
     function onMovieDropdownChanged() {
-      const selectEl = document.getElementById('movieSelect');
-      const selectedId = parseInt(selectEl.value, 10);
-      const movie = MOVIES_CATALOG.find(m => m.id === selectedId) || {
-        title_vi: selectEl.options[selectEl.selectedIndex]?.text.split(' (')[0] || 'Phim Chiếu Rạp',
-        poster_path: selectEl.options[selectEl.selectedIndex]?.dataset?.poster || '',
-        runtime_min: selectEl.options[selectEl.selectedIndex]?.dataset?.runtime || 120
-      };
+      const sel = document.getElementById('movieSelect');
+      const opt = sel.options[sel.selectedIndex];
+      if (!opt) return;
+      document.getElementById('movieInput').value = opt.dataset.title || opt.text.split(' (')[0];
+      currentPosterUrl = resolvePosterUrl(opt.dataset.poster);
+      applyManualOverride();
+    }
 
-      document.getElementById('movieInput').value = movie.title_vi;
-      document.getElementById('movieRuntimeBadge').innerText = `Thời lượng: ${movie.runtime_min} phút`;
-      
-      if (movie.poster_path) {
-        currentPosterUrl = `https://image.tmdb.org/t/p/w200${movie.poster_path}`;
-      } else {
-        currentPosterUrl = 'https://image.tmdb.org/t/p/w200/lnaGK9y2Dw1cwRz8e7X5plvYVdI.jpg';
+    function applyManualOverride() {
+      const rid = document.getElementById('manualRoomSelect').value || 'room1';
+      const dateStr = document.getElementById('dateInput').value || getTodayStr();
+      const timeStr = document.getElementById('timeInput').value || '19:00';
+      const movieTitle = (document.getElementById('movieInput').value || '').trim() || 'CineSight Movie';
+      const sel = document.getElementById('movieSelect');
+      const opt = sel.options[sel.selectedIndex];
+      const posterPath = opt?.dataset?.poster || '';
+      const rt = Number(opt?.dataset?.runtime || 120);
+
+      selectShowtime({
+        _manual: true,
+        room_id: rid,
+        room_name: ROOMS[rid]?.name || rid,
+        show_id: `${dateStr}T${timeStr}`,
+        date: dateStr,
+        start_time: timeStr,
+        end_time: '',
+        duration_minutes: rt,
+        movie_name: movieTitle,
+        poster_path: posterPath,
+        format_type: 'Thủ công',
+        sold_tickets_count: 0,
+        _phase: 'manual',
+        _statusText: 'Chế độ thủ công',
+        _statusClass: 'soon'
+      }, { keepSeats: selectedRoom === rid });
+    }
+
+    function updateSummaryPanel() {
+      const st = activeShowtime;
+      const roomInfo = ROOMS[selectedRoom] || { name: selectedRoom, total_seats: 136 };
+      if (!st) {
+        document.getElementById('summaryMovieTitle').innerText = 'Chưa chọn suất chiếu';
+        document.getElementById('summaryRoomTime').innerText = 'Chọn 1 suất ở Bước 1';
+        return;
       }
       document.getElementById('moviePosterPreview').src = currentPosterUrl;
+      document.getElementById('moviePosterPreview').onerror = function() { this.src = DEFAULT_POSTER; };
+      document.getElementById('summaryMovieTitle').innerText = st.movie_name || st.movie_title || 'CineSight Movie';
+      const rangeStr = st.end_time ? `${st.start_time} – ${st.end_time}` : st.start_time;
+      document.getElementById('summaryRoomTime').innerText = `Suất ${rangeStr} · Ngày ${st.date || selectedDate}`;
+      document.getElementById('summaryRoomBadge').innerText = (st.room_name || roomInfo.name || selectedRoom);
+
+      const sb = document.getElementById('summaryStatusBadge');
+      sb.className = `st-status ${st._statusClass || 'upcoming'}`;
+      sb.innerHTML = (st._phase === 'live' ? '<span class="pulse-dot"></span>' : '') + escapeHtml(st._statusText || 'Sắp chiếu');
+
+      const bookedCnt = currentRoomSeatsData
+        ? (currentRoomSeatsData.seat_details || []).filter(s => s.is_occupied).length
+        : Number(st.sold_tickets_count || 0);
+      document.getElementById('summaryBookedBadge').innerText = `🎫 Đã có trên server: ${bookedCnt} vé`;
+
+      document.getElementById('activeRoomDisplay').innerText = st.room_name || roomInfo.name;
+      document.getElementById('activeTimeDisplay').innerText = `${st.start_time} (${st.date || selectedDate})`;
+      document.getElementById('seatMapTitleLabel').innerText =
+        `Chọn ghế — ${st.room_name || roomInfo.name} (${currentRoomSeatsData?.total_seats || roomInfo.total_seats} ghế)`;
     }
 
-    function onCustomMovieInput() {
-      // Keep poster preview but allow typing custom title
+    // =========================================================================
+    // STEP 2: SƠ ĐỒ CAMERA HỒNG NGOẠI (1920x1080 SVG POLYGONS) & 2D GRID
+    // =========================================================================
+    async function loadRoomSeatsAndRenderMap() {
+      currentRoomSeatsData = null;
+      currentPolygons = {};
+      currentSeatMetaMap = new Map();
+
+      const showQuery = activeShowtime?.show_id ? `?show_id=${encodeURIComponent(activeShowtime.show_id)}` : '';
+      try {
+        const res = await fetch(`${API_BASE}/api/v1/rooms/${encodeURIComponent(selectedRoom)}/seats${showQuery}`, {
+          headers: apiHeaders()
+        });
+        if (res.ok) {
+          const data = await res.json();
+          currentRoomSeatsData = data;
+          currentPolygons = data.polygons || {};
+          (data.seat_details || []).forEach(sd => {
+            currentSeatMetaMap.set(normalizeSeatCode(sd.seat_id), sd);
+          });
+        }
+      } catch (_) {}
+
+      updateSummaryPanel();
+      rebuildQuickRowChips();
+      renderIrCameraMap();
+      build2DSeatGrid();
+      syncViewModeVisibility();
+      updateAllSeatVisuals();
     }
 
-    // 5. BUILD SEAT MAP (ROOM 3: 132 SEATS; ROOM 1,2,4: 136 SEATS)
-    function buildSeatMap() {
+    function setSeatViewMode(mode) {
+      seatViewMode = mode;
+      document.getElementById('tabIrCam').classList.toggle('active', mode === 'ir');
+      document.getElementById('tabGridCam').classList.toggle('active', mode === 'grid_cam');
+      document.getElementById('tabGridAud').classList.toggle('active', mode === 'grid_aud');
+      build2DSeatGrid();
+      syncViewModeVisibility();
+      updateAllSeatVisuals();
+    }
+
+    function syncViewModeVisibility() {
+      const irStage = document.getElementById('irStage');
+      const grid2d = document.getElementById('grid2dContainer');
+      const hasPolys = Object.keys(currentPolygons).length > 0;
+
+      if (seatViewMode === 'ir' && hasPolys) {
+        irStage.style.display = 'block';
+        grid2d.classList.remove('active');
+      } else if (seatViewMode === 'ir' && !hasPolys) {
+        // Fallback tự động sang 2D Góc Camera nếu phòng mới chưa hiệu chuẩn đa giác hoặc offline
+        irStage.style.display = 'none';
+        grid2d.classList.add('active');
+      } else {
+        irStage.style.display = 'none';
+        grid2d.classList.add('active');
+      }
+    }
+
+    function getPolygonGeometry(pts) {
+      if (!Array.isArray(pts) || pts.length < 3) return null;
+      let clean = pts;
+      const first = pts[0], last = pts[pts.length - 1];
+      if (pts.length > 3 && first[0] === last[0] && first[1] === last[1]) {
+        clean = pts.slice(0, -1);
+      }
+      let sx = 0, sy = 0, minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      clean.forEach(p => {
+        const x = Number(p[0]), y = Number(p[1]);
+        sx += x; sy += y;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      });
+      const n = clean.length;
+      return {
+        cx: sx / n,
+        cy: sy / n,
+        bw: Math.max(10, maxX - minX),
+        bh: Math.max(10, maxY - minY),
+        pointsAttr: clean.map(p => `${p[0]},${p[1]}`).join(' ')
+      };
+    }
+
+    function renderIrCameraMap() {
+      const imgEl = document.getElementById('irBgImage');
+      const svgEl = document.getElementById('irSvgOverlay');
+
+      if (customCctvBgUrl) {
+        imgEl.onerror = null;
+        imgEl.src = customCctvBgUrl;
+      } else {
+        const primaryUrl = `${API_BASE}/api/v1/calibration_image/${encodeURIComponent(selectedRoom)}?raw=true`;
+        const localFallback = `../ai_service/calibration_images/${selectedRoom}.jpg`;
+        imgEl.onerror = function() {
+          if (this.dataset.fbStep !== '1') {
+            this.dataset.fbStep = '1';
+            this.src = localFallback;
+          } else if (this.dataset.fbStep !== '2') {
+            this.dataset.fbStep = '2';
+            this.src = `${API_BASE}/api/v1/calibration_image/room1?raw=true`;
+          }
+        };
+        imgEl.dataset.fbStep = '0';
+        imgEl.src = primaryUrl;
+      }
+
+      svgEl.innerHTML = '';
+      const entries = Object.entries(currentPolygons);
+
+      entries.forEach(([rawId, pts]) => {
+        const seatId = normalizeSeatCode(rawId);
+        const meta = currentSeatMetaMap.get(seatId);
+        if (meta && meta.status === 'disabled') return;
+        const geom = getPolygonGeometry(pts);
+        if (!geom) return;
+
+        const g = document.createElementNS(SVG_NS, 'g');
+        g.setAttribute('class', 'ir-seat-g');
+        g.setAttribute('data-seat', seatId);
+
+        const poly = document.createElementNS(SVG_NS, 'polygon');
+        poly.setAttribute('class', 'ir-seat-poly');
+        poly.setAttribute('points', geom.pointsAttr);
+        g.appendChild(poly);
+
+        const fontSize = Math.max(13, Math.min(23, Math.round(Math.min(geom.bw * 0.40, geom.bh * 0.36))));
+        const text = document.createElementNS(SVG_NS, 'text');
+        text.setAttribute('class', 'ir-seat-text');
+        text.setAttribute('x', geom.cx.toFixed(1));
+        text.setAttribute('y', geom.cy.toFixed(1));
+        text.setAttribute('font-size', String(fontSize));
+        text.setAttribute('font-family', '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif');
+        text.setAttribute('font-weight', '800');
+        text.setAttribute('text-anchor', 'middle');
+        text.setAttribute('dominant-baseline', 'central');
+        text.setAttribute('paint-order', 'stroke');
+        text.setAttribute('stroke', 'rgba(2, 6, 23, 0.94)');
+        text.setAttribute('stroke-width', '4');
+        text.setAttribute('stroke-linejoin', 'round');
+        text.textContent = seatId;
+        g.appendChild(text);
+
+        // Click & Drag-to-Select (Brush)
+        g.addEventListener('pointerdown', (e) => {
+          e.preventDefault();
+          const willAdd = !selectedSeats.has(seatId);
+          isBrushing = true;
+          brushMode = willAdd ? 'add' : 'remove';
+          applySeatState(seatId, willAdd);
+          showHoverHud(seatId);
+        });
+
+        g.addEventListener('pointerenter', () => {
+          if (isBrushing) {
+            applySeatState(seatId, brushMode === 'add');
+          }
+          showHoverHud(seatId);
+        });
+
+        g.addEventListener('pointerleave', () => {
+          hideHoverHud();
+        });
+
+        svgEl.appendChild(g);
+      });
+    }
+
+    function styleSingleIrPolygon(g) {
+      const seatId = g.getAttribute('data-seat');
+      const poly = g.querySelector('.ir-seat-poly');
+      const text = g.querySelector('.ir-seat-text');
+      if (!poly || !text) return;
+
+      const meta = currentSeatMetaMap.get(seatId);
+      const tier = getSeatTier(seatId);
+      const isSelected = selectedSeats.has(seatId);
+      const isOccupied = Boolean(meta?.is_occupied);
+      const isMaint = meta?.status === 'maintenance';
+      const op = polyOpacity;
+
+      if (isSelected) {
+        poly.setAttribute('fill', `rgba(14, 165, 233, ${markOpacity.toFixed(2)})`);
+        poly.setAttribute('stroke', '#7DD3FC');
+        poly.setAttribute('stroke-width', '4.6');
+        poly.removeAttribute('stroke-dasharray');
+        text.setAttribute('fill', '#FFFFFF');
+      } else if (isMaint) {
+        poly.setAttribute('fill', `rgba(239, 68, 68, ${(0.38 * op).toFixed(2)})`);
+        poly.setAttribute('stroke', '#F87171');
+        poly.setAttribute('stroke-width', '2.5');
+        poly.setAttribute('stroke-dasharray', '6 4');
+        text.setAttribute('fill', '#FECACA');
+      } else if (isOccupied) {
+        poly.setAttribute('fill', `rgba(139, 92, 246, ${(0.48 * op).toFixed(2)})`);
+        poly.setAttribute('stroke', '#C4B5FD');
+        poly.setAttribute('stroke-width', '2.8');
+        poly.setAttribute('stroke-dasharray', '7 4');
+        text.setAttribute('fill', '#EDE9FE');
+      } else if (tier === 'VIP') {
+        poly.setAttribute('fill', `rgba(245, 158, 11, ${(0.30 * op).toFixed(2)})`);
+        poly.setAttribute('stroke', '#FBBF24');
+        poly.setAttribute('stroke-width', '2.4');
+        poly.removeAttribute('stroke-dasharray');
+        text.setAttribute('fill', '#FEF3C7');
+      } else if (tier === 'COUPLE') {
+        poly.setAttribute('fill', `rgba(236, 72, 153, ${(0.32 * op).toFixed(2)})`);
+        poly.setAttribute('stroke', '#F472B6');
+        poly.setAttribute('stroke-width', '2.4');
+        poly.removeAttribute('stroke-dasharray');
+        text.setAttribute('fill', '#FCE7F3');
+      } else {
+        poly.setAttribute('fill', `rgba(16, 185, 129, ${(0.26 * op).toFixed(2)})`);
+        poly.setAttribute('stroke', '#34D399');
+        poly.setAttribute('stroke-width', '2.4');
+        poly.removeAttribute('stroke-dasharray');
+        text.setAttribute('fill', '#ECFDF5');
+      }
+
+      text.style.display = (showSeatLabels || isSelected) ? '' : 'none';
+    }
+
+    function showHoverHud(seatId) {
+      const hud = document.getElementById('irHoverHud');
+      if (!hud) return;
+      const meta = currentSeatMetaMap.get(seatId);
+      const tier = getSeatTier(seatId);
+      const tierText = tier === 'VIP' ? 'VIP' : (tier === 'COUPLE' ? 'Ghế đôi' : 'Thường');
+      const stateParts = [];
+      if (selectedSeats.has(seatId)) stateParts.push('✓ Đang chọn tạo QR');
+      else stateParts.push('Click để chọn');
+      if (meta?.is_occupied) stateParts.push('🎫 Đã có vé trên Server');
+      if (meta?.status === 'maintenance') stateParts.push('🔧 Bảo trì');
+      hud.innerText = `Ghế ${seatId} · ${tierText} · ${stateParts.join(' · ')}`;
+      hud.classList.add('visible');
+    }
+
+    function hideHoverHud() {
+      const hud = document.getElementById('irHoverHud');
+      if (hud) hud.classList.remove('visible');
+    }
+
+    function onPolyOpacityChange(val) {
+      polyOpacity = Math.max(0.15, Math.min(1, Number(val) / 100));
+      document.querySelectorAll('#irSvgOverlay .ir-seat-g').forEach(styleSingleIrPolygon);
+    }
+
+    function onMarkOpacityChange(value) {
+      markOpacity = Number(value) / 100;
+      document.getElementById('markOpacityValue').textContent = `${value}%`;
+      document.querySelectorAll('#irSvgOverlay .ir-seat-g').forEach(styleSingleIrPolygon);
+    }
+
+    function toggleSeatLabels() {
+      showSeatLabels = !showSeatLabels;
+      document.querySelectorAll('#irSvgOverlay .ir-seat-g').forEach(styleSingleIrPolygon);
+    }
+
+    function toggleExpandMap() {
+      const wrap = document.getElementById('irStageWrapper');
+      const btn = document.getElementById('btnExpandMap');
+      const expanded = wrap.classList.toggle('expanded');
+      btn.innerText = expanded ? '✕ Thu gọn (Esc)' : '⛶ Phóng to';
+    }
+
+    // Custom test CCTV photo overlay (File picker + Drag & Drop)
+    function applyCustomCctvFile(file) {
+      if (!file || !file.type.startsWith('image/')) return;
+      if (customCctvBgUrl) URL.revokeObjectURL(customCctvBgUrl);
+      customCctvBgUrl = URL.createObjectURL(file);
+      customCctvBgName = file.name;
+      document.getElementById('btnResetBg').style.display = 'inline-flex';
+      document.getElementById('customBgLabel').innerText = `Đã phủ: ${file.name}`;
+      document.getElementById('cctvExportStatus').textContent = '';
+      if (seatViewMode !== 'ir') setSeatViewMode('ir');
+      renderIrCameraMap();
+      updateAllSeatVisuals();
+    }
+
+    function onCctvOverlayFile(e) {
+      const f = e.target.files?.[0];
+      if (f) applyCustomCctvFile(f);
+      e.target.value = '';
+    }
+
+    function resetCustomCctvBg(rerender = true) {
+      if (customCctvBgUrl) URL.revokeObjectURL(customCctvBgUrl);
+      customCctvBgUrl = null;
+      customCctvBgName = '';
+      document.getElementById('btnResetBg').style.display = 'none';
+      document.getElementById('customBgLabel').innerText = '';
+      document.getElementById('cctvExportStatus').textContent = '';
+      syncCctvDownloadButton();
+      if (rerender) {
+        renderIrCameraMap();
+        updateAllSeatVisuals();
+      }
+    }
+
+    function syncCctvDownloadButton() {
+      const button = document.getElementById('btnDownloadMarkedCctv');
+      const image = document.getElementById('irBgImage');
+      const svg = document.getElementById('irSvgOverlay');
+      const hasPhoto = customCctvBgUrl && image.src === customCctvBgUrl && image.complete && image.naturalWidth;
+      const hasMarks = selectedSeats.size > 0 && Array.from(svg.children).some(seat => selectedSeats.has(seat.dataset.seat));
+      button.disabled = exportingMarkedCctv || !hasPhoto || !hasMarks;
+      button.textContent = exportingMarkedCctv ? 'Đang tạo ảnh…' : 'Tải ảnh đã đánh dấu';
+    }
+
+    async function downloadMarkedCctv() {
+      syncCctvDownloadButton();
+      if (document.getElementById('btnDownloadMarkedCctv').disabled) return;
+
+      const image = document.getElementById('irBgImage');
+      const svg = document.getElementById('irSvgOverlay');
+      const status = document.getElementById('cctvExportStatus');
+      const sourceUrl = customCctvBgUrl;
+      const basename = customCctvBgName.replace(/\.[^.]+$/, '') || `anh-${selectedRoom}`;
+      let overlayUrl;
+
+      exportingMarkedCctv = true;
+      status.textContent = '';
+      syncCctvDownloadButton();
+
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = image.naturalWidth;
+        canvas.height = image.naturalHeight;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(image, 0, 0);
+
+        const overlay = svg.cloneNode(false);
+        overlay.setAttribute('width', canvas.width);
+        overlay.setAttribute('height', canvas.height);
+        for (const seat of svg.children) {
+          if (selectedSeats.has(seat.dataset.seat)) overlay.appendChild(seat.cloneNode(true));
+        }
+        const markup = new XMLSerializer().serializeToString(overlay);
+        overlayUrl = URL.createObjectURL(new Blob([markup], { type: 'image/svg+xml;charset=utf-8' }));
+
+        const marks = new Image();
+        marks.src = overlayUrl;
+        await marks.decode();
+        ctx.drawImage(marks, 0, 0);
+
+        const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+        if (!png) throw new Error('PNG export failed');
+
+        const link = document.createElement('a');
+        const pngUrl = URL.createObjectURL(png);
+        link.download = `${basename}_da-danh-dau.png`;
+        link.href = pngUrl;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(pngUrl), 1000);
+      } catch (_) {
+        if (customCctvBgUrl === sourceUrl) {
+          status.textContent = 'Không tạo được ảnh PNG. Hãy tải lại ảnh CCTV rồi thử lại.';
+        }
+      } finally {
+        if (overlayUrl) URL.revokeObjectURL(overlayUrl);
+        exportingMarkedCctv = false;
+        syncCctvDownloadButton();
+      }
+    }
+
+    // =========================================================================
+    // 2D GRID VIEW (CAMERA PERSPECTIVE & AUDIENCE PERSPECTIVE)
+    // =========================================================================
+    function build2DSeatGrid() {
       const grid = document.getElementById('seatGrid');
       grid.innerHTML = '';
 
-      const titleEl = document.getElementById('seatMapTitleLabel');
-      if (titleEl) {
-        const badge = document.getElementById('selectedCountBadge');
-        const badgeHtml = badge ? badge.outerHTML : '<small id="selectedCountBadge"></small>';
+      const isCameraPerspective = (seatViewMode !== 'grid_aud'); // 'ir' fallback & 'grid_cam' both use camera POV!
+      document.getElementById('gridScreenTop').style.display = isCameraPerspective ? 'none' : 'block';
+      document.getElementById('gridScreenBottom').style.display = isCameraPerspective ? 'block' : 'none';
+
+      const details = (currentRoomSeatsData?.seat_details || []).filter(s => s.status !== 'disabled');
+
+      if (details.length > 0) {
+        const byRow = {};
+        let maxCol = 0;
+        details.forEach(s => {
+          if (!byRow[s.row_label]) byRow[s.row_label] = [];
+          byRow[s.row_label].push(s);
+          if (s.col_index > maxCol) maxCol = s.col_index;
+        });
+
+        let rowLabels = Object.keys(byRow).sort();
+        if (isCameraPerspective) rowLabels = rowLabels.reverse(); // L..A từ trên xuống dưới đúng góc camera!
+
+        rowLabels.forEach(rl => {
+          const rowEl = document.createElement('div');
+          rowEl.className = 'seat-row';
+          const lblL = document.createElement('span');
+          lblL.className = 'row-label';
+          lblL.innerText = rl;
+          rowEl.appendChild(lblL);
+
+          const colMap = new Map();
+          byRow[rl].forEach(s => colMap.set(s.col_index, s));
+
+          const cols = [];
+          for (let c = 0; c <= maxCol; c++) cols.push(c);
+          // Trong DB: col_index sắp theo góc Khán giả (số ghế lớn ở trái -> nhỏ ở phải).
+          // Khi lật sang Góc Camera Hồng Ngoại: đảo ngược ngang để số ghế 01 ở trái -> 16 ở phải!
+          if (isCameraPerspective) cols.reverse();
+
+          cols.forEach(c => {
+            const seatObj = colMap.get(c);
+            if (seatObj) {
+              rowEl.appendChild(createSeatBtn(normalizeSeatCode(seatObj.seat_id), seatObj));
+            } else {
+              const sp = document.createElement('span');
+              sp.className = 'seat-btn spacer';
+              rowEl.appendChild(sp);
+            }
+          });
+
+          const lblR = document.createElement('span');
+          lblR.className = 'row-label';
+          lblR.innerText = rl;
+          rowEl.appendChild(lblR);
+          grid.appendChild(rowEl);
+        });
+        return;
+      }
+
+      // Offline fallback layout (132 ghế phòng 3, 136 ghế phòng 1/2/4)
+      const buildFallbackRows = () => {
         if (selectedRoom === 'room3') {
-          titleEl.innerHTML = `5. Chọn ghế trên sơ đồ 2D (132 ghế · Phòng 3 VIP) ${badgeHtml}`;
-        } else {
-          titleEl.innerHTML = `5. Chọn ghế trên sơ đồ 2D (136 ghế chuẩn) ${badgeHtml}`;
+          const rows = [
+            { r: 'A', nums: Array.from({ length: 10 }, (_, i) => 10 - i), padL: 4, padR: 4 }
+          ];
+          ['B','C','D','E','F','G','H','I'].forEach(r => {
+            rows.push({ r, nums: Array.from({ length: 13 }, (_, i) => 13 - i), padL: 2, padR: 3 });
+          });
+          rows.push({ r: 'J', nums: Array.from({ length: 18 }, (_, i) => 18 - i), padL: 0, padR: 0 });
+          return rows;
         }
-      }
-
-      if (selectedRoom === 'room3') {
-        // --- SƠ ĐỒ PHÒNG 3: 132 GHẾ ---
-        const rowA = document.createElement('div');
-        rowA.className = 'seat-row';
-        rowA.innerHTML = '<span class="row-label">A</span>' + '<span class="seat-btn spacer"></span>'.repeat(4);
-        for (let i = 10; i >= 1; i--) {
-          const id = `A${String(i).padStart(2, '0')}`;
-          rowA.appendChild(createSeatBtn(id));
-        }
-        rowA.innerHTML += '<span class="seat-btn spacer"></span>'.repeat(4) + '<span class="row-label">A</span>';
-        grid.appendChild(rowA);
-
-        const letters = ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I'];
-        letters.forEach(letter => {
-          const row = document.createElement('div');
-          row.className = 'seat-row';
-          row.innerHTML = `<span class="row-label">${letter}</span>` + '<span class="seat-btn spacer"></span>'.repeat(2);
-          for (let i = 13; i >= 1; i--) {
-            const id = `${letter}${String(i).padStart(2, '0')}`;
-            row.appendChild(createSeatBtn(id));
-          }
-          row.innerHTML += '<span class="seat-btn spacer"></span>'.repeat(3) + `<span class="row-label">${letter}</span>`;
-          grid.appendChild(row);
+        const rows = [
+          { r: 'A', nums: Array.from({ length: 8 }, (_, i) => 8 - i), padL: 2, padR: 6 }
+        ];
+        ['B','C','D','E','F','G','H','I','J'].forEach(r => {
+          rows.push({ r, nums: Array.from({ length: 11 }, (_, i) => 11 - i), padL: 1, padR: 4 });
         });
+        rows.push({ r: 'K', nums: [13,12,11,10,9,8,7,6,5,4,3, null, null, 2, 1], padL: 1, padR: 0 });
+        rows.push({ r: 'L', nums: Array.from({ length: 16 }, (_, i) => 16 - i), padL: 0, padR: 0 });
+        return rows;
+      };
 
-        const rowJ = document.createElement('div');
-        rowJ.className = 'seat-row';
-        rowJ.innerHTML = '<span class="row-label">J</span>';
-        for (let i = 18; i >= 1; i--) {
-          const id = `J${String(i).padStart(2, '0')}`;
-          rowJ.appendChild(createSeatBtn(id));
-        }
-        rowJ.innerHTML += '<span class="row-label">J</span>';
-        grid.appendChild(rowJ);
-      } else {
-        // --- SƠ ĐỒ CHUẨN 136 GHẾ (HÀNG A ĐẾN L) ---
-        const rowA = document.createElement('div');
-        rowA.className = 'seat-row';
-        rowA.innerHTML = '<span class="row-label">A</span><span class="seat-btn spacer"></span><span class="seat-btn spacer"></span>';
-        for (let i = 8; i >= 1; i--) {
-          const id = `A${String(i).padStart(2, '0')}`;
-          rowA.appendChild(createSeatBtn(id));
-        }
-        rowA.innerHTML += '<span class="seat-btn spacer"></span>'.repeat(6) + '<span class="row-label">A</span>';
-        grid.appendChild(rowA);
+      let rows = buildFallbackRows();
+      if (isCameraPerspective) rows = rows.slice().reverse();
 
-        const letters = ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'];
-        letters.forEach(letter => {
-          const row = document.createElement('div');
-          row.className = 'seat-row';
-          row.innerHTML = `<span class="row-label">${letter}</span><span class="seat-btn spacer"></span>`;
-          for (let i = 11; i >= 1; i--) {
-            const id = `${letter}${String(i).padStart(2, '0')}`;
-            row.appendChild(createSeatBtn(id));
+      rows.forEach(cfg => {
+        const rowEl = document.createElement('div');
+        rowEl.className = 'seat-row';
+        rowEl.innerHTML = `<span class="row-label">${cfg.r}</span>`;
+        const padLeft = isCameraPerspective ? cfg.padR : cfg.padL;
+        const padRight = isCameraPerspective ? cfg.padL : cfg.padR;
+        const seq = isCameraPerspective ? cfg.nums.slice().reverse() : cfg.nums;
+
+        for (let i = 0; i < padLeft; i++) {
+          const sp = document.createElement('span');
+          sp.className = 'seat-btn spacer';
+          rowEl.appendChild(sp);
+        }
+        seq.forEach(n => {
+          if (n === null) {
+            const sp = document.createElement('span');
+            sp.className = 'seat-btn spacer';
+            rowEl.appendChild(sp);
+          } else {
+            const id = `${cfg.r}${String(n).padStart(2, '0')}`;
+            rowEl.appendChild(createSeatBtn(id, null));
           }
-          row.innerHTML += '<span class="seat-btn spacer"></span>'.repeat(4) + `<span class="row-label">${letter}</span>`;
-          grid.appendChild(row);
         });
-
-        const rowK = document.createElement('div');
-        rowK.className = 'seat-row';
-        rowK.innerHTML = '<span class="row-label">K</span><span class="seat-btn spacer"></span>';
-        for (let i = 13; i >= 3; i--) {
-          const id = `K${String(i).padStart(2, '0')}`;
-          rowK.appendChild(createSeatBtn(id));
+        for (let i = 0; i < padRight; i++) {
+          const sp = document.createElement('span');
+          sp.className = 'seat-btn spacer';
+          rowEl.appendChild(sp);
         }
-        rowK.innerHTML += '<span class="seat-btn spacer"></span><span class="seat-btn spacer"></span>';
-        rowK.appendChild(createSeatBtn('K02'));
-        rowK.appendChild(createSeatBtn('K01'));
-        rowK.innerHTML += '<span class="row-label">K</span>';
-        grid.appendChild(rowK);
-
-        const rowL = document.createElement('div');
-        rowL.className = 'seat-row';
-        rowL.innerHTML = '<span class="row-label">L</span>';
-        for (let i = 16; i >= 1; i--) {
-          const id = `L${String(i).padStart(2, '0')}`;
-          rowL.appendChild(createSeatBtn(id));
-        }
-        rowL.innerHTML += '<span class="row-label">L</span>';
-        grid.appendChild(rowL);
-      }
-
-      updateSeatMapHighlights();
+        const lblR = document.createElement('span');
+        lblR.className = 'row-label';
+        lblR.innerText = cfg.r;
+        rowEl.appendChild(lblR);
+        grid.appendChild(rowEl);
+      });
     }
 
-    function createSeatBtn(id) {
+    function createSeatBtn(id, seatObj) {
       const btn = document.createElement('div');
+      const tier = (seatObj?.seat_tier || getSeatTier(id)).toUpperCase();
       btn.className = 'seat-btn';
+      if (tier === 'VIP') btn.classList.add('tier-vip');
+      else if (tier === 'COUPLE') btn.classList.add('tier-couple');
+      if (seatObj?.is_occupied) btn.classList.add('synced-booked');
+      if (seatObj?.status === 'maintenance') btn.classList.add('maintenance');
+
       btn.id = `seat_${id}`;
-      btn.innerText = id.substring(1);
-      btn.title = `Ghế ${id}`;
-      btn.onclick = () => toggleSeat(id);
+      btn.dataset.seat = id;
+      btn.innerText = id.replace(/^[A-Z]+/, '');
+      btn.title = `Ghế ${id} · ${tier}${seatObj?.is_occupied ? ' · Đã có vé trên Server' : ''}`;
+
+      btn.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        const willAdd = !selectedSeats.has(id);
+        isBrushing = true;
+        brushMode = willAdd ? 'add' : 'remove';
+        applySeatState(id, willAdd);
+      });
+      btn.addEventListener('pointerenter', () => {
+        if (isBrushing) applySeatState(id, brushMode === 'add');
+      });
       return btn;
     }
 
-    // TWO-WAY SEAT SELECTION: CLICK & TEXT INPUT
-    function toggleSeat(id) {
-      if (selectedSeats.has(id)) {
-        selectedSeats.delete(id);
-      } else {
-        selectedSeats.add(id);
-      }
-      syncSeatsToInput();
+    function rebuildQuickRowChips() {
+      const container = document.getElementById('quickRowChips');
+      if (!container) return;
+      const rows = (currentRoomSeatsData?.rows && currentRoomSeatsData.rows.length > 0)
+        ? currentRoomSeatsData.rows
+        : (selectedRoom === 'room3' ? ['A','B','C','D','E','F','G','H','I','J'] : ['A','B','C','D','E','F','G','H','I','J','K','L']);
+      container.innerHTML = rows.map(r =>
+        `<span class="chip" onclick="selectRow('${escapeHtml(r)}')">Hàng ${escapeHtml(r)}</span>`
+      ).join('');
     }
 
-    function updateSeatMapHighlights() {
-      document.querySelectorAll('.seat-btn:not(.spacer)').forEach(btn => {
-        const id = btn.id.replace('seat_', '');
-        btn.classList.toggle('selected', selectedSeats.has(id));
-      });
-      const badge = document.getElementById('selectedCountBadge');
-      if (badge) {
-        badge.innerText = `Đã chọn: ${selectedSeats.size} ghế (${Array.from(selectedSeats).sort().join(', ') || 'Chưa chọn'})`;
-      }
+    // =========================================================================
+    // TWO-WAY SEAT SELECTION
+    // =========================================================================
+    function applySeatState(id, add) {
+      const clean = normalizeSeatCode(id);
+      if (!clean) return;
+      if (add) selectedSeats.add(clean);
+      else selectedSeats.delete(clean);
+      syncSeatsToInput();
     }
 
     function syncSeatsToInput() {
       const arr = Array.from(selectedSeats).sort();
       document.getElementById('seatsInput').value = arr.join(', ');
-      updateSeatMapHighlights();
+      updateAllSeatVisuals();
     }
 
     function onSeatsTextInput() {
@@ -1107,27 +2538,33 @@
         const clean = normalizeSeatCode(s);
         if (clean.length >= 2) selectedSeats.add(clean);
       });
-      updateSeatMapHighlights();
+      updateAllSeatVisuals();
+    }
+
+    function getAllAvailableSeatIds() {
+      if (currentRoomSeatsData?.seats && currentRoomSeatsData.seats.length > 0) {
+        return currentRoomSeatsData.seats.map(normalizeSeatCode);
+      }
+      const polyKeys = Object.keys(currentPolygons);
+      if (polyKeys.length > 0) return polyKeys.map(normalizeSeatCode);
+      return Array.from(document.querySelectorAll('#seatGrid .seat-btn:not(.spacer)')).map(b => b.dataset.seat);
     }
 
     function selectRow(letter) {
-      document.querySelectorAll('.seat-btn:not(.spacer)').forEach(btn => {
-        const id = btn.id.replace('seat_', '');
-        if (id.startsWith(letter)) {
-          selectedSeats.add(id);
-        }
+      const prefix = String(letter).toUpperCase();
+      getAllAvailableSeatIds().forEach(id => {
+        if (id.replace(/\d+$/, '') === prefix) selectedSeats.add(id);
       });
       syncSeatsToInput();
     }
 
     function selectRandom(count) {
-      clearAllSeats();
-      const allBtns = Array.from(document.querySelectorAll('.seat-btn:not(.spacer)'));
-      const shuffled = allBtns.sort(() => 0.5 - Math.random());
-      shuffled.slice(0, count).forEach(btn => {
-        const id = btn.id.replace('seat_', '');
-        selectedSeats.add(id);
-      });
+      const pool = getAllAvailableSeatIds().filter(id => !selectedSeats.has(id));
+      for (let i = pool.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [pool[i], pool[j]] = [pool[j], pool[i]];
+      }
+      pool.slice(0, count).forEach(id => selectedSeats.add(id));
       syncSeatsToInput();
     }
 
@@ -1136,7 +2573,32 @@
       syncSeatsToInput();
     }
 
-    // HMAC-SHA256 Digital Signature (Option B - UC03/UC04 Anti-Forgery)
+    function updateAllSeatVisuals() {
+      document.querySelectorAll('#irSvgOverlay .ir-seat-g').forEach(styleSingleIrPolygon);
+      document.getElementById('btnClearSeatMarks').disabled = selectedSeats.size === 0;
+      syncCctvDownloadButton();
+      document.querySelectorAll('#seatGrid .seat-btn:not(.spacer)').forEach(btn => {
+        btn.classList.toggle('selected', selectedSeats.has(btn.dataset.seat));
+      });
+
+      let std = 0, vip = 0, couple = 0;
+      selectedSeats.forEach(id => {
+        const t = getSeatTier(id);
+        if (t === 'VIP') vip++;
+        else if (t === 'COUPLE') couple++;
+        else std++;
+      });
+
+      document.getElementById('cntTierStd').innerText = std;
+      document.getElementById('cntTierVip').innerText = vip;
+      document.getElementById('cntTierCouple').innerText = couple;
+      document.getElementById('selectedCountBadge').innerText = `${selectedSeats.size} ghế`;
+      document.getElementById('btnGenerateQr').innerText = `TẠO MÃ VÉ QR NGAY (${selectedSeats.size} VÉ)`;
+    }
+
+    // =========================================================================
+    // HMAC-SHA256 DIGITAL SIGNATURE (GIỮ NGUYÊN CHUẨN SERVER & MOBILE APP)
+    // =========================================================================
     const QR_HMAC_SECRET = "CINESIGHT_QR_HMAC_2026_SECRET_KEY";
     const VIP_ROWS = new Set(["F", "G", "H", "I", "J"]);
 
@@ -1158,6 +2620,8 @@
     function getSeatTier(seat) {
       const clean = normalizeSeatCode(seat);
       if (!clean) return "STANDARD";
+      const meta = currentSeatMetaMap.get(clean);
+      if (meta && meta.seat_tier) return String(meta.seat_tier).toUpperCase();
       return VIP_ROWS.has(clean[0]) ? "VIP" : "STANDARD";
     }
 
@@ -1255,14 +2719,27 @@
       return hmacSha256Hex(QR_HMAC_SECRET, canonical).slice(0, 16);
     }
 
-    // 6. GENERATE MULTIPLE QR CODES AT ONCE
+    // =========================================================================
+    // STEP 3: GENERATE QR CODES & SYNC TO SERVER
+    // =========================================================================
     function generateQRCodes() {
-      const date = document.getElementById('dateInput').value || new Date().toISOString().split('T')[0];
-      const time = document.getElementById('timeInput').value || '19:00';
-      const movie = document.getElementById('movieInput').value.trim() || 'CineSight Movie';
-      const showId = `${date}T${time}`;
+      const st = activeShowtime;
+      const date = st?.date || document.getElementById('dateInput').value || getTodayStr();
+      const time = st?.start_time || document.getElementById('timeInput').value || '19:00';
+      const movie = st?.movie_name || document.getElementById('movieInput').value.trim() || 'CineSight Movie';
+      const showId = st?.show_id || `${date}T${time}`;
       const room = selectedRoom;
-      const roomName = ROOMS[room].name;
+      const roomName = st?.room_name || ROOMS[room]?.name || room;
+
+      const seats = Array.from(selectedSeats).sort();
+      if (seats.length === 0) {
+        alert('Vui lòng chạm hoặc kéo chuột chọn ít nhất 1 ghế trên sơ đồ Camera Hồng Ngoại!');
+        return;
+      }
+
+      // Tự đóng phóng to nếu đang mở full-screen
+      const wrap = document.getElementById('irStageWrapper');
+      if (wrap.classList.contains('expanded')) toggleExpandMap();
 
       document.getElementById('activeRoomDisplay').innerText = roomName;
       document.getElementById('activeTimeDisplay').innerText = `${time} (${date})`;
@@ -1271,47 +2748,38 @@
       container.innerHTML = '';
       generatedTicketsData = [];
 
-      const seats = Array.from(selectedSeats).sort();
-      if (seats.length === 0) {
-        alert('Vui lòng chọn ít nhất 1 ghế trên sơ đồ hoặc nhập mã ghế vào ô text!');
-        return;
-      }
-
       const sampleNames = [
         'Nguyễn Văn An', 'Trần Thị Bình', 'Lê Hoàng Cường', 'Phạm Minh Đức',
         'Võ Thị Mai', 'Đặng Quốc Tuấn', 'Bùi Tuấn Kiệt', 'Nguyễn Hoàng Minh',
         'Phạm Ngọc Linh', 'Trần Thanh Thảo'
       ];
 
-      const ticketsToBuild = [];
-      seats.forEach((seat, idx) => {
+      const ticketsToBuild = seats.map((seat, idx) => {
         const cust = sampleNames[idx % sampleNames.length];
         const randId = Math.floor(1000 + Math.random() * 9000);
         const cleanSeat = normalizeSeatCode(seat);
         const tId = `TICK-${room.toUpperCase()}-${cleanSeat}-${randId}`;
         const tier = getSeatTier(cleanSeat);
         const sig = signTicketQR(room, showId, tId, cleanSeat);
-
-        ticketsToBuild.push({
+        return {
           ticket: tId,
-          room: room,
-          roomName: roomName,
+          room,
+          roomName,
           seat: cleanSeat,
-          tier: tier,
-          sig: sig,
+          tier,
+          sig,
           show: showId,
-          time: time,
-          date: date,
-          movie: movie,
+          time,
+          date,
+          movie,
           poster: currentPosterUrl,
           customer: cust
-        });
+        };
       });
 
       generatedTicketsData = ticketsToBuild;
       document.getElementById('totalCountDisplay').innerText = ticketsToBuild.length;
 
-      // Render all tickets into the grid simultaneously
       ticketsToBuild.forEach((item, index) => {
         const payload = {
           ticket: item.ticket,
@@ -1324,18 +2792,19 @@
           movie: item.movie
         };
         const jsonStr = JSON.stringify(payload);
-        const tierLabel = item.tier === 'VIP' ? 'GHẾ VIP' : 'GHẾ THƯỜNG';
+        const tierLabel = item.tier === 'VIP' ? 'GHẾ VIP' : (item.tier === 'COUPLE' ? 'GHẾ ĐÔI' : 'GHẾ THƯỜNG');
+        const tierBadgeCls = item.tier === 'VIP' ? 'vip' : (item.tier === 'COUPLE' ? 'couple' : '');
 
         const card = document.createElement('div');
         card.className = 'ticket-card';
         card.innerHTML = `
           <div class="ticket-header-banner">
-            <img class="ticket-poster-img" src="${item.poster}" alt="Poster" onerror="this.src='https://image.tmdb.org/t/p/w200/lnaGK9y2Dw1cwRz8e7X5plvYVdI.jpg'">
+            <img class="ticket-poster-img" src="${escapeHtml(item.poster)}" alt="Poster" onerror="this.src='${DEFAULT_POSTER}'">
             <div class="ticket-banner-info">
-              <div class="ticket-movie-title">${item.movie}</div>
-              <div class="ticket-meta-tag">${item.roomName} • Suất ${item.time} (${item.date})</div>
-              <div class="ticket-seat-badge">${tierLabel} • ${item.seat}</div>
-              <div class="ticket-customer-name">Khách: <strong>${item.customer}</strong></div>
+              <div class="ticket-movie-title">${escapeHtml(item.movie)}</div>
+              <div class="ticket-meta-tag">${escapeHtml(item.roomName)} • Suất ${escapeHtml(item.time)} (${escapeHtml(item.date)})</div>
+              <div class="ticket-seat-badge ${tierBadgeCls}">${tierLabel} • ${escapeHtml(item.seat)}</div>
+              <div class="ticket-customer-name">Khách: <strong>${escapeHtml(item.customer)}</strong></div>
             </div>
           </div>
 
@@ -1347,22 +2816,16 @@
 
           <div class="ticket-qr-section">
             <div class="ticket-qr-wrap" id="qr_box_${index}"></div>
-            <div class="ticket-code-label">${item.ticket} <span style="opacity:0.65;font-size:10px;">(SIG: ${item.sig.slice(0,8)})</span></div>
+            <div class="ticket-code-label">${escapeHtml(item.ticket)} <span style="opacity:0.65;font-size:10px;">(SIG: ${escapeHtml(item.sig.slice(0, 8))})</span></div>
           </div>
 
           <div class="ticket-actions">
-            <button class="btn-sm" onclick="downloadSingleQR(${index}, '${item.seat}')">
-              Tải ảnh QR
-            </button>
-            <button class="btn-sm" onclick="copySingleJSON(${index})">
-              Copy JSON
-            </button>
+            <button type="button" class="btn-sm" onclick="downloadSingleQR(${index}, '${escapeHtml(item.seat)}')">Tải ảnh QR</button>
+            <button type="button" class="btn-sm" onclick="copySingleJSON(${index})">Copy JSON</button>
           </div>
         `;
-
         container.appendChild(card);
 
-        // Generate QR code for this ticket
         const qrEl = document.getElementById(`qr_box_${index}`);
         try {
           new QRCode(qrEl, {
@@ -1374,30 +2837,21 @@
             correctLevel: QRCode.CorrectLevel.M
           });
         } catch (qrErr) {
-          console.error("QR Generation Error for ticket:", item.ticket, qrErr);
-          qrEl.innerHTML = `<div style="color:#EF4444; font-size:11px; padding:10px; text-align:center;">Lỗi tạo QR: ${qrErr.message}</div>`;
+          qrEl.innerHTML = `<div style="color:#EF4444; font-size:11px; padding:10px; text-align:center;">Lỗi tạo QR: ${escapeHtml(qrErr.message)}</div>`;
         }
       });
 
-      // Update status message
       const statusMsg = document.getElementById('createStatusMsg');
-      if (statusMsg) {
-        statusMsg.style.color = '#34D399';
-        statusMsg.innerHTML = ` Đã tạo thành công <strong>${ticketsToBuild.length}</strong> vé QR xem phim (đã ký số HMAC-SHA256)!`;
-      }
+      statusMsg.style.color = '#34D399';
+      statusMsg.innerHTML = `✓ Đã tạo <strong>${ticketsToBuild.length}</strong> vé QR ký số HMAC-SHA256 cho ${escapeHtml(roomName)} (${escapeHtml(time)})!`;
 
-      // Smoothly scroll to tickets area so user immediately sees them
-      const outArea = document.querySelector('.output-area');
-      if (outArea) {
-        outArea.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
+      document.getElementById('outputSection').scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
 
     function downloadSingleQR(index, seat) {
       const qrEl = document.getElementById(`qr_box_${index}`);
       const img = qrEl.querySelector('img') || qrEl.querySelector('canvas');
       if (!img) return;
-
       const link = document.createElement('a');
       link.download = `VE_${selectedRoom.toUpperCase()}_${seat}.png`;
       link.href = img.src || img.toDataURL("image/png");
@@ -1443,14 +2897,18 @@
 
     async function syncDirectToServer() {
       if (generatedTicketsData.length === 0) {
-        alert('Vui lòng bấm TẠO MÃ VÉ QR trước khi đồng bộ lên server!');
-        return;
+        if (selectedSeats.size > 0) {
+          generateQRCodes();
+        } else {
+          alert('Vui lòng chọn ghế và tạo mã QR trước khi đồng bộ lên server!');
+          return;
+        }
       }
 
       const statusEl = document.getElementById('syncStatus');
       statusEl.style.display = 'block';
       statusEl.style.color = '#38BDF8';
-      statusEl.innerText = 'Đang đồng bộ vé lên Server AI (http://127.0.0.1:8000)...';
+      statusEl.innerText = `Đang đồng bộ ${generatedTicketsData.length} vé lên ${API_BASE}...`;
 
       const roomId = generatedTicketsData[0].room;
       const showId = generatedTicketsData[0].show;
@@ -1468,33 +2926,86 @@
       formData.append('scanned_tickets', JSON.stringify(ticketsArray));
 
       try {
-        const res = await fetch('http://127.0.0.1:8000/api/v1/sync_tickets', {
+        const res = await fetch(`${API_BASE}/api/v1/sync_tickets`, {
           method: 'POST',
-          headers: {
-            'X-Camera-Key': 'CINESIGHT_CAM_SECURE_2026'
-          },
+          headers: apiHeaders({ 'X-Camera-Key': 'CINESIGHT_CAM_SECURE_2026' }),
           body: formData
         });
         const data = await res.json();
         if (res.ok && data.status === 'success') {
           statusEl.style.color = '#34D399';
-          statusEl.innerText = `Đồng bộ thành công ${ticketsArray.length} vé cho ${roomId.toUpperCase()} (${showId}) lên Server AI!`;
+          statusEl.innerText = `✓ Đồng bộ thành công ${ticketsArray.length} vé (${roomId.toUpperCase()} · ${showId}) lên Server AI!`;
+          // Làm mới trạng thái ghế đã có vé trên sơ đồ Camera & đếm vé trên thẻ suất chiếu
+          await loadRoomSeatsAndRenderMap();
+          await refreshShowtimes(true);
         } else {
           statusEl.style.color = '#F87171';
           statusEl.innerText = `Server từ chối: ${data.error || 'Lỗi không xác định'}`;
         }
       } catch (err) {
         statusEl.style.color = '#F87171';
-        statusEl.innerText = 'Không thể kết nối tới http://127.0.0.1:8000 (Vui lòng bật AI Service)';
+        statusEl.innerText = `Không thể kết nối tới ${API_BASE} (Vui lòng bật AI Service)`;
       }
     }
 
-    // INITIALIZATION ON LOAD
+    // =========================================================================
+    // GLOBAL EVENTS & BOOTSTRAP
+    // =========================================================================
+    window.addEventListener('pointerup', () => { isBrushing = false; });
+    window.addEventListener('pointercancel', () => { isBrushing = false; });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        const wrap = document.getElementById('irStageWrapper');
+        if (wrap && wrap.classList.contains('expanded')) toggleExpandMap();
+      }
+    });
+
+    function initDragDropCctvBg() {
+      const stage = document.getElementById('irStage');
+      if (!stage) return;
+      ['dragenter', 'dragover'].forEach(ev => {
+        stage.addEventListener(ev, (e) => {
+          e.preventDefault();
+          stage.classList.add('drag-over');
+        });
+      });
+      ['dragleave', 'drop'].forEach(ev => {
+        stage.addEventListener(ev, (e) => {
+          e.preventDefault();
+          stage.classList.remove('drag-over');
+        });
+      });
+      stage.addEventListener('drop', (e) => {
+        const f = e.dataTransfer?.files?.[0];
+        if (f && f.type.startsWith('image/')) applyCustomCctvFile(f);
+      });
+    }
+
+    async function bootstrapFromServer() {
+      document.getElementById('apiBaseInput').value = API_BASE;
+      await Promise.all([loadRoomsFromServer(), initMoviesDropdown()]);
+      await refreshShowtimes(false);
+    }
+
+    // Tự động cập nhật lại trạng thái ĐANG CHIẾU / ẩn suất vừa kết thúc mỗi 30 giây
+    setInterval(() => {
+      if (serverOnline && allDayShowtimes.length > 0) {
+        computeAndRenderShowtimes(true);
+      }
+    }, 30000);
+
     window.onload = function() {
       initDateConstraints();
-      initMoviesDropdown();
-      buildSeatMap();
-      generateQRCodes();
+      initDragDropCctvBg();
+      const image = document.getElementById('irBgImage');
+      image.addEventListener('load', syncCctvDownloadButton);
+      image.addEventListener('error', () => {
+        if (customCctvBgUrl && image.src === customCctvBgUrl) {
+          document.getElementById('cctvExportStatus').textContent = 'Không đọc được ảnh CCTV. Hãy chọn tệp ảnh khác.';
+        }
+        syncCctvDownloadButton();
+      });
+      bootstrapFromServer();
     };
   </script>
 </body>

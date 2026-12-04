@@ -70,7 +70,12 @@ class _HomeShellState extends State<HomeShell> {
     try {
       final alerts = await ApiClient.fetchAlerts();
       final activeAlerts = alerts.where((a) => (a['resolved'] == 0 || a['resolved'] == false)).toList();
-      final currentCount = activeAlerts.length;
+      final activeSeatAlerts = activeAlerts.where((a) {
+        final atype = a['alert_type']?.toString() ?? '';
+        final sid = a['seat_id']?.toString().trim() ?? '';
+        return atype != 'over_capacity' && sid.isNotEmpty;
+      }).toList();
+      final currentCount = activeSeatAlerts.isNotEmpty ? activeSeatAlerts.length : activeAlerts.length;
 
       if (!mounted) return;
 
@@ -79,7 +84,9 @@ class _HomeShellState extends State<HomeShell> {
         HapticFeedback.heavyImpact();
 
         // Trích xuất 3 thông số nghiệp vụ từ cảnh báo AI mới nhất (chống spam thông báo)
-        final latestAlert = activeAlerts.isNotEmpty ? activeAlerts.first : null;
+        final latestAlert = activeSeatAlerts.isNotEmpty
+            ? activeSeatAlerts.first
+            : (activeAlerts.isNotEmpty ? activeAlerts.first : null);
         final roomName = latestAlert != null
             ? formatRoomName(latestAlert['room_id']?.toString())
             : 'Phòng chiếu';
@@ -91,7 +98,9 @@ class _HomeShellState extends State<HomeShell> {
         final seatsDisplay = rawSeats.isNotEmpty
             ? rawSeats.join(', ')
             : (latestAlert?['seat_id'] ?? latestAlert?['seats'] ?? 'N/A').toString();
-        final alertSeatsCount = latestAlert?['room_alert_count'] ?? currentCount;
+        final alertSeatsCount = rawSeats.isNotEmpty
+            ? rawSeats.length
+            : (latestAlert?['seat_alerts_count'] ?? latestAlert?['room_alert_count'] ?? currentCount);
 
         ScaffoldMessenger.of(context).hideCurrentSnackBar();
         ScaffoldMessenger.of(context).showSnackBar(
@@ -265,6 +274,12 @@ class _HomeShellState extends State<HomeShell> {
                                           );
                                           _onTabTapped(1);
                                         },
+                                        onGoToWarnings: () {
+                                          Navigator.of(navCtx).popUntil(
+                                            (route) => route.isFirst,
+                                          );
+                                          _onTabTapped(2);
+                                        },
                                       ),
                                     ),
                                   );
@@ -323,6 +338,12 @@ class _HomeShellState extends State<HomeShell> {
                                             (route) => route.isFirst,
                                           );
                                           _onTabTapped(1);
+                                        },
+                                        onGoToWarnings: () {
+                                          Navigator.of(navCtx).popUntil(
+                                            (route) => route.isFirst,
+                                          );
+                                          _onTabTapped(2);
                                         },
                                       ),
                                     ),
@@ -395,6 +416,11 @@ class _HomeShellState extends State<HomeShell> {
                                   Navigator.of(navCtx)
                                       .popUntil((route) => route.isFirst);
                                   _onTabTapped(1);
+                                },
+                                onGoToWarnings: () {
+                                  Navigator.of(navCtx)
+                                      .popUntil((route) => route.isFirst);
+                                  _onTabTapped(2);
                                 },
                               ),
                             ),

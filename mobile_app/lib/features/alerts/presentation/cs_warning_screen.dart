@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:mobile_app/core/network/api_client.dart';
 import 'package:mobile_app/theme/app_theme.dart';
@@ -27,11 +29,160 @@ class CSWarningScreenState extends State<CSWarningScreen> {
   final Set<String> _expandedRooms = {};
   bool _isBatchResolving = false;
   bool _isCameraView = false;
+  String _sourceFilter = 'all'; // 'all' | 'mine' | 'auto'
+  final Set<String> _scanningRooms = {};
+  Timer? _cooldownTimer;
 
   @override
   void initState() {
     super.initState();
     loadAlerts();
+  }
+
+  @override
+  void dispose() {
+    _cooldownTimer?.cancel();
+    super.dispose();
+  }
+
+  bool _isManualAlert(dynamic a) {
+    if (a is! Map) return false;
+    final src = (a['trigger_source']?.toString() ?? '').trim().toUpperCase();
+    return src == 'STAFF_MOBILE_MANUAL';
+  }
+
+  bool _isMyManualAlert(dynamic a) {
+    if (!_isManualAlert(a)) return false;
+    final curUser = ApiClient.currentUser;
+    if (curUser == null) return true;
+    final myId = curUser['id'];
+    final byId = a['triggered_by_id'];
+    if (myId != null && byId != null) {
+      return '$myId' == '$byId';
+    }
+    final myName = (curUser['name'] ?? curUser['username'] ?? '')
+        .toString()
+        .trim()
+        .toLowerCase();
+    final byName = (a['triggered_by_name'] ?? '').toString().trim().toLowerCase();
+    if (myName.isNotEmpty && byName.isNotEmpty) {
+      return myName == byName;
+    }
+    return true;
+  }
+
+  String _formatShortTime(String? rawTs) {
+    if (rawTs == null || rawTs.trim().isEmpty) return '';
+    final dt = DateTime.tryParse(rawTs.trim())?.toLocal();
+    if (dt == null) return '';
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mm = dt.minute.toString().padLeft(2, '0');
+    final ss = dt.second.toString().padLeft(2, '0');
+    return '$hh:$mm:$ss';
+  }
+
+  void _ensureCooldownTicker() {
+    final hasAnyActiveCooldown =
+        ApiClient.getRemainingGlobalScanCooldownSeconds() > 0 ||
+        _alerts.any((a) {
+          final rid = a['room_id']?.toString() ?? '';
+          return rid.isNotEmpty &&
+              ApiClient.getEffectiveScanCooldownSeconds(rid) > 0;
+        });
+
+    if (hasAnyActiveCooldown) {
+      _cooldownTimer ??= Timer.periodic(const Duration(seconds: 1), (timer) {
+        if (!mounted) {
+          timer.cancel();
+          _cooldownTimer = null;
+          return;
+        }
+        final stillCooling =
+            ApiClient.getRemainingGlobalScanCooldownSeconds() > 0 ||
+            _alerts.any((a) {
+              final rid = a['room_id']?.toString() ?? '';
+              return rid.isNotEmpty &&
+                  ApiClient.getEffectiveScanCooldownSeconds(rid) > 0;
+            });
+        setState(() {});
+        if (!stillCooling) {
+          timer.cancel();
+          _cooldownTimer = null;
+        }
+      });
+    } else {
+      _cooldownTimer?.cancel();
+      _cooldownTimer = null;
+    }
+  }
+
+  Future<void> _handleRescanRoom(
+    String roomId,
+    String showId,
+    String roomDisplayName,
+  ) async {
+    final normRoom = ApiClient.normalizeRoomId(roomId);
+    if (_scanningRooms.contains(normRoom) ||
+        ApiClient.getEffectiveScanCooldownSeconds(normRoom) > 0) {
+      return;
+    }
+
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _scanningRooms.add(normRoom));
+
+    final res = await ApiClient.triggerRoomAiScan(normRoom, showId);
+    if (!mounted) return;
+
+    setState(() {
+      _scanningRooms.remove(normRoom);
+    });
+    _ensureCooldownTicker();
+
+    if (res['success'] == true && res['data'] is Map) {
+      final data = Map<String, dynamic>.from(res['data'] as Map);
+      final summary = (data['summary'] is Map)
+          ? Map<String, dynamic>.from(data['summary'] as Map)
+          : <String, dynamic>{};
+      final alerts = (data['alerts'] is Map)
+          ? Map<String, dynamic>.from(data['alerts'] as Map)
+          : <String, dynamic>{};
+      final detectedPeople = summary['total_detected_people'] ?? 0;
+      final illegalCount = (alerts['illegal_occupants'] as List?)?.length ?? 0;
+      final missingCount = (alerts['missing_guests'] as List?)?.length ?? 0;
+      final totalViolations = illegalCount + missingCount;
+
+      await loadAlerts();
+      if (!mounted) return;
+
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          backgroundColor: totalViolations > 0
+              ? CSAppColors.danger
+              : CSAppColors.success,
+          content: Text(
+            totalViolations > 0
+                ? 'Đã quét lại $roomDisplayName: $detectedPeople người • còn $totalViolations ghế cảnh báo'
+                : 'Đã quét lại $roomDisplayName: Không còn vi phạm!',
+          ),
+        ),
+      );
+    } else {
+      final isCooldown = res['isCooldown'] == true;
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          backgroundColor: isCooldown
+              ? CSAppColors.warning
+              : CSAppColors.danger,
+          content: Text(
+            res['error']?.toString() ?? 'Không thể quét lại AI cho $roomDisplayName.',
+          ),
+        ),
+      );
+    }
   }
 
   /// Hàm công khai cho phép HomeShell gọi tải lại từ ngoài
@@ -42,6 +193,7 @@ class CSWarningScreenState extends State<CSWarningScreen> {
         _alerts = alerts;
         _isLoading = false;
       });
+      _ensureCooldownTicker();
     }
   }
 
@@ -64,6 +216,13 @@ class CSWarningScreenState extends State<CSWarningScreen> {
       groups.putIfAbsent(key, () => []).add(a);
     }
     return groups;
+  }
+
+  static bool _isSeatAlert(dynamic a) {
+    if (a is! Map) return false;
+    final atype = a['alert_type']?.toString() ?? '';
+    final sid = a['seat_id']?.toString().trim() ?? '';
+    return atype != 'over_capacity' && sid.isNotEmpty;
   }
 
   static String _normSeatKey(String code) {
@@ -231,6 +390,43 @@ class CSWarningScreenState extends State<CSWarningScreen> {
   @override
   Widget build(BuildContext context) {
     final grouped = _groupByRoomAndShow();
+    // Sắp xếp ưu tiên "Kết quả của bạn" lên đầu, sau đó tới quét thủ công khác, rồi mới tới quét tự động
+    final sortedEntries = grouped.entries.toList()
+      ..sort((a, b) {
+        final aFirst = a.value.first;
+        final bFirst = b.value.first;
+        int rankOf(dynamic item) {
+          if (_isMyManualAlert(item)) return 0;
+          if (_isManualAlert(item)) return 1;
+          return 2;
+        }
+
+        final rDiff = rankOf(aFirst).compareTo(rankOf(bFirst));
+        if (rDiff != 0) return rDiff;
+        final tsA = aFirst['timestamp']?.toString() ?? '';
+        final tsB = bFirst['timestamp']?.toString() ?? '';
+        return tsB.compareTo(tsA);
+      });
+
+    final myCount =
+        sortedEntries.where((e) => _isMyManualAlert(e.value.first)).length;
+    final autoCount =
+        sortedEntries.where((e) => !_isManualAlert(e.value.first)).length;
+
+    final filteredEntries = sortedEntries.where((entry) {
+      final first = entry.value.first;
+      if (_sourceFilter == 'mine') return _isMyManualAlert(first);
+      if (_sourceFilter == 'auto') return !_isManualAlert(first);
+      return true;
+    }).toList();
+
+    final lastCleanSummary = ApiClient.lastManualScanSummary;
+    final bool showCleanManualBanner = lastCleanSummary != null &&
+        lastCleanSummary['dismissed'] != true &&
+        ((lastCleanSummary['violations_count'] as num?)?.toInt() ?? 0) == 0 &&
+        _sourceFilter != 'auto';
+
+    final totalSeatAlertsAllRooms = _alerts.where(_isSeatAlert).length;
     final bool isLight = CSAppColors.isLight;
 
     return Scaffold(
@@ -270,7 +466,7 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                         children: [
                           Text(
                             _alerts.isNotEmpty
-                                ? 'CẢNH BÁO TỪ HỆ THỐNG AI (${grouped.length} PHÒNG • ${_alerts.length} GHẾ)'
+                                ? 'CẢNH BÁO TỪ HỆ THỐNG AI (${grouped.length} PHÒNG • $totalSeatAlertsAllRooms GHẾ)'
                                 : 'HỆ THỐNG AN TOÀN',
                             style: TextStyle(
                               color: _alerts.isNotEmpty ? CSAppColors.danger : CSAppColors.success,
@@ -300,30 +496,85 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                 ),
               ),
 
+              // Thanh lọc phân tách nguồn quét: Tất cả | Kết quả của bạn | Hệ thống tự động
+              if (_alerts.isNotEmpty || showCleanManualBanner)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: CSAppColors.surface,
+                    border: Border(
+                      bottom: BorderSide(color: CSAppColors.border),
+                    ),
+                  ),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        _buildSourceFilterChip(
+                          id: 'all',
+                          label: 'Tất cả (${sortedEntries.length})',
+                          icon: Icons.layers_outlined,
+                          activeColor: CSAppColors.primary,
+                        ),
+                        const SizedBox(width: 8),
+                        _buildSourceFilterChip(
+                          id: 'mine',
+                          label: 'Kết quả của bạn ($myCount)',
+                          icon: Icons.person_rounded,
+                          activeColor: const Color(0xFF0284C7),
+                        ),
+                        const SizedBox(width: 8),
+                        _buildSourceFilterChip(
+                          id: 'auto',
+                          label: 'Hệ thống tự động ($autoCount)',
+                          icon: Icons.smart_toy_outlined,
+                          activeColor: const Color(0xFF7C3AED),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+
               // Danh sách cảnh báo gom nhóm theo phòng
               Expanded(
                 child: _isLoading
                     ? const Center(child: CircularProgressIndicator())
-                    : _alerts.isEmpty
+                    : (filteredEntries.isEmpty && !showCleanManualBanner)
                         ? ListView(
                             children: [
                               Padding(
                                 padding: const EdgeInsets.symmetric(vertical: 80, horizontal: 20),
                                 child: Column(
                                   children: [
-                                    const Icon(Icons.verified_user_outlined, color: CSAppColors.success, size: 54),
+                                    Icon(
+                                      _sourceFilter == 'mine'
+                                          ? Icons.person_search_outlined
+                                          : Icons.verified_user_outlined,
+                                      color: _sourceFilter == 'mine'
+                                          ? const Color(0xFF0284C7)
+                                          : CSAppColors.success,
+                                      size: 54,
+                                    ),
                                     const SizedBox(height: 12),
                                     Text(
-                                      'Không có cảnh báo vi phạm nào!',
+                                      _sourceFilter == 'mine'
+                                          ? 'Chưa có cảnh báo nào từ nút quét của bạn'
+                                          : _sourceFilter == 'auto'
+                                              ? 'Không có cảnh báo quét tự động nào!'
+                                              : 'Không có cảnh báo vi phạm nào!',
                                       style: TextStyle(
                                         fontWeight: FontWeight.bold,
                                         fontSize: 16,
                                         color: CSAppColors.textPrimary,
                                       ),
+                                      textAlign: TextAlign.center,
                                     ),
                                     const SizedBox(height: 6),
                                     Text(
-                                      'Mọi vị trí ngồi trong rạp đều khớp với vé đã soát.',
+                                      _sourceFilter == 'mine'
+                                          ? 'Bấm nút "Quét AI phòng chiếu" trong Sơ đồ phòng để xem kết quả được lưu tại đây.'
+                                          : 'Mọi vị trí ngồi trong rạp đều khớp với vé đã soát.',
                                       style: TextStyle(color: CSAppColors.muted, fontSize: 12),
                                       textAlign: TextAlign.center,
                                     ),
@@ -334,7 +585,10 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                           )
                         : ListView(
                             padding: const EdgeInsets.fromLTRB(12, 12, 12, 110),
-                            children: grouped.entries.map((entry) {
+                            children: [
+                              if (showCleanManualBanner)
+                                _buildCleanManualScanBanner(lastCleanSummary),
+                              ...filteredEntries.map((entry) {
                               final groupKey = entry.key;
                               final roomAlerts = entry.value;
                               final first = roomAlerts.first;
@@ -342,11 +596,20 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                               final showId = first['show_id']?.toString() ?? '';
                               final roomName = _formatRoomName(roomId);
                               final timeDisplay = showId.contains('T') ? showId.split('T')[1] : showId;
+                              final isMine = _isMyManualAlert(first);
+                              final isManual = _isManualAlert(first);
+                              final byName = first['triggered_by_name']?.toString() ?? '';
+                              final trigSrc = (first['trigger_source']?.toString() ?? '').trim().toUpperCase();
+                              final scanTimeStr = _formatShortTime(first['timestamp']?.toString());
 
-                              // 3 chỉ số nghiệp vụ
+                              // 3 chỉ số nghiệp vụ (tách cờ tổng hợp over_capacity khỏi số ghế vi phạm)
                               final scannedTickets = first['scanned_tickets_count'] ?? 0;
                               final detectedPeople = first['detected_people_count'] ?? 0;
-                              final totalRoomAlerts = roomAlerts.length;
+                              final seatAlerts = roomAlerts.where(_isSeatAlert).toList();
+                              final hasOverCapacity =
+                                  roomAlerts.any((a) => a['alert_type'] == 'over_capacity') ||
+                                  first['over_capacity'] == true;
+                              final totalRoomAlerts = seatAlerts.length;
 
                               final isExpanded = _expandedRooms.contains(groupKey);
 
@@ -357,8 +620,10 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                                     color: CSAppColors.surface,
                                     borderRadius: BorderRadius.circular(12),
                                     border: Border.all(
-                                      color: CSAppColors.danger.withValues(alpha: 0.6),
-                                      width: 1.5,
+                                      color: isMine
+                                          ? const Color(0xFF0284C7).withValues(alpha: 0.75)
+                                          : CSAppColors.danger.withValues(alpha: 0.6),
+                                      width: isMine ? 1.8 : 1.5,
                                     ),
                                     boxShadow: [
                                       BoxSideShadow(
@@ -378,34 +643,139 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                                           color: CSAppColors.danger.withValues(alpha: 0.12),
                                           borderRadius: const BorderRadius.vertical(top: Radius.circular(10)),
                                         ),
-                                        child: Row(
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
                                           children: [
-                                            const Icon(Icons.meeting_room_outlined, color: CSAppColors.danger, size: 20),
-                                            const SizedBox(width: 8),
-                                            Expanded(
-                                              child: Text(
-                                                '$roomName • Suất $timeDisplay',
-                                                style: TextStyle(
-                                                  fontWeight: FontWeight.w800,
-                                                  fontSize: 14,
-                                                  color: CSAppColors.textPrimary,
+                                            Row(
+                                              children: [
+                                                const Icon(Icons.meeting_room_outlined, color: CSAppColors.danger, size: 20),
+                                                const SizedBox(width: 8),
+                                                Expanded(
+                                                  child: Text(
+                                                    '$roomName • Suất $timeDisplay',
+                                                    style: TextStyle(
+                                                      fontWeight: FontWeight.w800,
+                                                      fontSize: 14,
+                                                      color: CSAppColors.textPrimary,
+                                                    ),
+                                                  ),
                                                 ),
-                                              ),
+                                                if (hasOverCapacity)
+                                                  Container(
+                                                    margin: const EdgeInsets.only(right: 6),
+                                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                                                    decoration: BoxDecoration(
+                                                      color: const Color(0xFFF59E0B).withValues(alpha: 0.2),
+                                                      borderRadius: BorderRadius.circular(6),
+                                                      border: Border.all(
+                                                        color: const Color(0xFFF59E0B).withValues(alpha: 0.7),
+                                                      ),
+                                                    ),
+                                                    child: const Text(
+                                                      'Vượt ngưỡng',
+                                                      style: TextStyle(
+                                                        color: Color(0xFFD97706),
+                                                        fontSize: 10,
+                                                        fontWeight: FontWeight.w800,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                Container(
+                                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                                  decoration: BoxDecoration(
+                                                    color: CSAppColors.danger,
+                                                    borderRadius: BorderRadius.circular(6),
+                                                  ),
+                                                  child: Text(
+                                                    '$totalRoomAlerts ghế',
+                                                    style: const TextStyle(
+                                                      color: Colors.white,
+                                                      fontSize: 11,
+                                                      fontWeight: FontWeight.bold,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
                                             ),
-                                            Container(
-                                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                                              decoration: BoxDecoration(
-                                                color: CSAppColors.danger,
-                                                borderRadius: BorderRadius.circular(6),
-                                              ),
-                                              child: Text(
-                                                '$totalRoomAlerts cảnh báo',
-                                                style: const TextStyle(
-                                                  color: Colors.white,
-                                                  fontSize: 11,
-                                                  fontWeight: FontWeight.bold,
+                                            const SizedBox(height: 6),
+                                            // Title nhỏ phân biệt rõ "Kết quả của bạn" vs "Hệ thống tự động"
+                                            Row(
+                                              children: [
+                                                Flexible(
+                                                  child: Container(
+                                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                                    decoration: BoxDecoration(
+                                                      color: isMine
+                                                          ? const Color(0xFF0284C7).withValues(alpha: 0.16)
+                                                          : isManual
+                                                              ? const Color(0xFF0D9488).withValues(alpha: 0.16)
+                                                              : const Color(0xFF7C3AED).withValues(alpha: 0.14),
+                                                      borderRadius: BorderRadius.circular(999),
+                                                      border: Border.all(
+                                                        color: isMine
+                                                            ? const Color(0xFF0284C7).withValues(alpha: 0.65)
+                                                            : isManual
+                                                                ? const Color(0xFF0D9488).withValues(alpha: 0.55)
+                                                                : const Color(0xFF7C3AED).withValues(alpha: 0.45),
+                                                      ),
+                                                    ),
+                                                    child: Row(
+                                                      mainAxisSize: MainAxisSize.min,
+                                                      children: [
+                                                        Icon(
+                                                          isMine || isManual
+                                                              ? Icons.person_rounded
+                                                              : Icons.smart_toy_outlined,
+                                                          size: 12,
+                                                          color: isMine
+                                                              ? const Color(0xFF0284C7)
+                                                              : isManual
+                                                                  ? const Color(0xFF0D9488)
+                                                                  : const Color(0xFF7C3AED),
+                                                        ),
+                                                        const SizedBox(width: 4),
+                                                        Flexible(
+                                                          child: Text(
+                                                            isMine
+                                                                ? 'Kết quả của bạn'
+                                                                : isManual
+                                                                    ? (byName.isNotEmpty
+                                                                        ? 'Quét thủ công • $byName'
+                                                                        : 'Quét thủ công nhân viên')
+                                                                    : trigSrc == 'AUTO_T_MINUS_5'
+                                                                        ? 'Hệ thống tự động (T−5)'
+                                                                        : trigSrc == 'AUTO_T_MINUS_3'
+                                                                            ? 'Hệ thống tự động (T−3)'
+                                                                            : 'Hệ thống tự động',
+                                                            maxLines: 1,
+                                                            overflow: TextOverflow.ellipsis,
+                                                            style: TextStyle(
+                                                              fontSize: 10.5,
+                                                              fontWeight: FontWeight.w800,
+                                                              color: isMine
+                                                                  ? const Color(0xFF0284C7)
+                                                                  : isManual
+                                                                      ? const Color(0xFF0D9488)
+                                                                      : const Color(0xFF7C3AED),
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
                                                 ),
-                                              ),
+                                                if (scanTimeStr.isNotEmpty) ...[
+                                                  const SizedBox(width: 8),
+                                                  Text(
+                                                    'Lúc $scanTimeStr',
+                                                    style: TextStyle(
+                                                      fontSize: 10.5,
+                                                      color: CSAppColors.muted,
+                                                      fontWeight: FontWeight.w600,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ],
                                             ),
                                           ],
                                         ),
@@ -482,39 +852,48 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                                                 ),
                                               ),
                                               child: Column(
+                                                crossAxisAlignment: CrossAxisAlignment.start,
                                                 children: [
-                                                  Row(
-                                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                                    children: [
-                                                      Row(
-                                                        children: [
-                                                          const Icon(
-                                                            Icons.grid_view_rounded,
-                                                            size: 14,
-                                                            color: CSAppColors.danger,
-                                                          ),
-                                                          const SizedBox(width: 5),
-                                                          Text(
-                                                            'SƠ ĐỒ GHẾ CẢNH BÁO TRỰC QUAN',
-                                                            style: TextStyle(
-                                                              fontSize: 11,
-                                                              fontWeight: FontWeight.w800,
-                                                              color: CSAppColors.textPrimary,
-                                                              letterSpacing: 0.4,
+                                                  SizedBox(
+                                                    width: double.infinity,
+                                                    child: Wrap(
+                                                      alignment: WrapAlignment.spaceBetween,
+                                                      crossAxisAlignment: WrapCrossAlignment.center,
+                                                      spacing: 8,
+                                                      runSpacing: 6,
+                                                      children: [
+                                                        Row(
+                                                          mainAxisSize: MainAxisSize.min,
+                                                          children: [
+                                                            const Icon(
+                                                              Icons.grid_view_rounded,
+                                                              size: 14,
+                                                              color: CSAppColors.danger,
                                                             ),
-                                                          ),
-                                                        ],
-                                                      ),
-                                                      Row(
-                                                        children: [
-                                                          _buildMiniLegendDot(CSAppColors.danger, 'Vi phạm (${redSeats.length})'),
-                                                          if (amberSeats.isNotEmpty) ...[
-                                                            const SizedBox(width: 8),
-                                                            _buildMiniLegendDot(CSAppColors.warning, 'Vắng (${amberSeats.length})'),
+                                                            const SizedBox(width: 5),
+                                                            Text(
+                                                              'SƠ ĐỒ GHẾ CẢNH BÁO TRỰC QUAN',
+                                                              style: TextStyle(
+                                                                fontSize: 10.5,
+                                                                fontWeight: FontWeight.w800,
+                                                                color: CSAppColors.textPrimary,
+                                                                letterSpacing: 0.2,
+                                                              ),
+                                                            ),
                                                           ],
-                                                        ],
-                                                      ),
-                                                    ],
+                                                        ),
+                                                        Row(
+                                                          mainAxisSize: MainAxisSize.min,
+                                                          children: [
+                                                            _buildMiniLegendDot(CSAppColors.danger, 'Vi phạm (${redSeats.length})'),
+                                                            if (amberSeats.isNotEmpty) ...[
+                                                              const SizedBox(width: 8),
+                                                              _buildMiniLegendDot(CSAppColors.warning, 'Vắng (${amberSeats.length})'),
+                                                            ],
+                                                          ],
+                                                        ),
+                                                      ],
+                                                    ),
                                                   ),
                                                     const SizedBox(height: 6),
                                                     Row(
@@ -597,7 +976,8 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                                                             ),
                                                           ),
                                                         );
-                                                        if (res == true) loadAlerts();
+                                                        if (!mounted) return;
+                                                      if (res == true) loadAlerts();
                                                       } else {
                                                         ScaffoldMessenger.of(context).hideCurrentSnackBar();
                                                         ScaffoldMessenger.of(context).showSnackBar(
@@ -641,6 +1021,83 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                                         ),
 
                                       const SizedBox(height: 10),
+
+                                      // Nút Quét lại AI theo phòng (có hiệu ứng nhạt đi + đếm giây cooldown)
+                                      Builder(
+                                        builder: (_) {
+                                          final normRoom = ApiClient.normalizeRoomId(roomId);
+                                          final isScanning = _scanningRooms.contains(normRoom);
+                                          final cooldownSec =
+                                              ApiClient.getEffectiveScanCooldownSeconds(normRoom);
+                                          final isCoolingDown = !isScanning && cooldownSec > 0;
+                                          final isDisabled = isScanning || isCoolingDown;
+                                          const Color aiAccent = Color(0xFF0284C7);
+
+                                          return Padding(
+                                            padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+                                            child: AnimatedOpacity(
+                                              opacity: isCoolingDown ? 0.5 : 1.0,
+                                              duration: const Duration(milliseconds: 220),
+                                              child: SizedBox(
+                                                width: double.infinity,
+                                                height: 40,
+                                                child: OutlinedButton.icon(
+                                                  onPressed: isDisabled
+                                                      ? null
+                                                      : () => _handleRescanRoom(
+                                                          roomId,
+                                                          showId,
+                                                          roomName,
+                                                        ),
+                                                  icon: isScanning
+                                                      ? const SizedBox(
+                                                          width: 14,
+                                                          height: 14,
+                                                          child: CircularProgressIndicator(
+                                                            strokeWidth: 2,
+                                                            color: aiAccent,
+                                                          ),
+                                                        )
+                                                      : Icon(
+                                                          isCoolingDown
+                                                              ? Icons.hourglass_top_rounded
+                                                              : Icons.radar_rounded,
+                                                          size: 16,
+                                                        ),
+                                                  label: Text(
+                                                    isScanning
+                                                        ? 'Đang quét lại AI...'
+                                                        : isCoolingDown
+                                                        ? 'Chờ ${cooldownSec}s để quét lại...'
+                                                        : 'Quét lại AI kiểm tra phòng này',
+                                                    style: const TextStyle(
+                                                      fontWeight: FontWeight.w700,
+                                                      fontSize: 12,
+                                                    ),
+                                                  ),
+                                                  style: OutlinedButton.styleFrom(
+                                                    foregroundColor: aiAccent,
+                                                    disabledForegroundColor: isScanning
+                                                        ? aiAccent
+                                                        : CSAppColors.muted,
+                                                    backgroundColor: isCoolingDown
+                                                        ? CSAppColors.surfaceStrong
+                                                        : aiAccent.withValues(alpha: 0.08),
+                                                    side: BorderSide(
+                                                      color: isCoolingDown
+                                                          ? CSAppColors.border
+                                                          : aiAccent.withValues(alpha: 0.6),
+                                                    ),
+                                                    shape: RoundedRectangleBorder(
+                                                      borderRadius: BorderRadius.circular(8),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          );
+                                        },
+                                      ),
 
                                       // Hàng nút bấm: Xử lý 1 chạm & Xem chi tiết
                                       Padding(
@@ -692,7 +1149,7 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                                         ),
                                       ),
 
-                                      // Danh sách chi tiết từng ghế khi bấm mở rộng
+                                      // Danh sách chi tiết từng ghế khi bấm mở rộng (chỉ hiển thị các ghế thật, kèm banner vượt ngưỡng riêng nếu có)
                                       if (isExpanded)
                                         Container(
                                           padding: const EdgeInsets.fromLTRB(14, 6, 14, 12),
@@ -701,82 +1158,258 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                                             borderRadius: const BorderRadius.vertical(bottom: Radius.circular(10)),
                                           ),
                                           child: Column(
-                                            children: roomAlerts.map((warning) {
-                                              final atype = warning['alert_type']?.toString() ?? '';
-                                              final color = _color(atype);
-                                              final isHopping = warning['suspected_type'] == 'vip_seat_hopping';
-                                              final isDup = atype == 'duplicate_scan';
-                                              final isForged = atype == 'forged_ticket';
-                                              final isIll = atype == 'illegal_occupant' || isDup || isForged;
-                                              final seat = warning['seat_id'] ?? 'N/A';
-                                              final tier = warning['seat_tier']?.toString() ?? '';
-                                              final title = isHopping
-                                                  ? '🔄 Nghi vấn tự ý chuyển từ ghế Thường ${warning["hopping_from"]} lên VIP $seat'
-                                                  : isDup
-                                                      ? '⚠️ Gian lận quét trùng vé đa thiết bị'
-                                                      : isForged
-                                                          ? '🚨 Phát hiện vé giả mạo chữ ký số'
-                                                          : isIll
-                                                              ? 'Khách ngồi sai ghế / Không có vé'
-                                                              : 'Ghế trống bất thường (Đã có vé)';
-
-                                              return Padding(
-                                                padding: const EdgeInsets.only(top: 8),
-                                                child: InkWell(
-                                                  onTap: () async {
-                                                    final res = await Navigator.push(
-                                                      context,
-                                                      MaterialPageRoute(
-                                                        builder: (_) => CSWarningDetailScreen(
-                                                          alertId: warning['id'] ?? 1,
-                                                          alertData: warning,
-                                                          onResolved: loadAlerts,
-                                                        ),
-                                                      ),
-                                                    );
-                                                    if (res == true) loadAlerts();
-                                                  },
-                                                  child: Container(
-                                                    padding: const EdgeInsets.all(10),
-                                                    decoration: BoxDecoration(
-                                                      color: CSAppColors.surface,
-                                                      borderRadius: BorderRadius.circular(8),
-                                                      border: Border.all(color: color.withValues(alpha: 0.5)),
-                                                    ),
-                                                    child: Row(
-                                                      children: [
-                                                        Icon(isIll ? Icons.person_off : Icons.event_seat, color: color, size: 20),
-                                                        const SizedBox(width: 8),
-                                                        Expanded(
-                                                          child: Column(
-                                                            crossAxisAlignment: CrossAxisAlignment.start,
-                                                            children: [
-                                                              Text(title, style: TextStyle(color: color, fontWeight: FontWeight.bold, fontSize: 12)),
-                                                              Text(
-                                                                'Vị trí ghế: $seat${tier == "VIP" ? " (Hạng VIP)" : " (Hạng Thường)"}',
-                                                                style: TextStyle(fontSize: 11, color: CSAppColors.muted),
-                                                              ),
-                                                            ],
-                                                          ),
-                                                        ),
-                                                        Icon(Icons.arrow_forward_ios, size: 12, color: CSAppColors.muted),
-                                                      ],
+                                            children: [
+                                              if (hasOverCapacity)
+                                                Container(
+                                                  width: double.infinity,
+                                                  margin: const EdgeInsets.only(top: 6, bottom: 4),
+                                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                                  decoration: BoxDecoration(
+                                                    color: const Color(0xFFF59E0B).withValues(alpha: 0.14),
+                                                    borderRadius: BorderRadius.circular(8),
+                                                    border: Border.all(
+                                                      color: const Color(0xFFF59E0B).withValues(alpha: 0.55),
                                                     ),
                                                   ),
+                                                  child: const Row(
+                                                    children: [
+                                                      Icon(Icons.groups_rounded, color: Color(0xFFD97706), size: 18),
+                                                      SizedBox(width: 8),
+                                                      Expanded(
+                                                        child: Text(
+                                                          'Cảnh báo tổng hợp: Phòng vượt ngưỡng chênh lệch tải đã cấu hình (không tính thêm vào số ghế).',
+                                                          style: TextStyle(
+                                                            color: Color(0xFFD97706),
+                                                            fontSize: 11,
+                                                            fontWeight: FontWeight.w700,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
                                                 ),
-                                              );
-                                            }).toList(),
+                                              ...seatAlerts.map((warning) {
+                                                final atype = warning['alert_type']?.toString() ?? '';
+                                                final color = _color(atype);
+                                                final isHopping = warning['suspected_type'] == 'vip_seat_hopping';
+                                                final isDup = atype == 'duplicate_scan';
+                                                final isForged = atype == 'forged_ticket';
+                                                final isIll = atype == 'illegal_occupant' || isDup || isForged;
+                                                final seat = warning['seat_id'] ?? 'N/A';
+                                                final tier = warning['seat_tier']?.toString() ?? '';
+                                                final title = isHopping
+                                                    ? '🔄 Nghi vấn tự ý chuyển từ ghế Thường ${warning["hopping_from"]} lên VIP $seat'
+                                                    : isDup
+                                                        ? '⚠️ Gian lận quét trùng vé đa thiết bị'
+                                                        : isForged
+                                                            ? '🚨 Phát hiện vé giả mạo chữ ký số'
+                                                            : isIll
+                                                                ? 'Khách ngồi sai ghế / Không có vé'
+                                                                : 'Ghế trống bất thường (Đã có vé)';
+
+                                                return Padding(
+                                                  padding: const EdgeInsets.only(top: 8),
+                                                  child: InkWell(
+                                                    onTap: () async {
+                                                      final res = await Navigator.push(
+                                                        context,
+                                                        MaterialPageRoute(
+                                                          builder: (_) => CSWarningDetailScreen(
+                                                            alertId: warning['id'] ?? 1,
+                                                            alertData: warning,
+                                                            onResolved: loadAlerts,
+                                                          ),
+                                                        ),
+                                                      );
+                                                      if (!mounted) return;
+                                                      if (res == true) loadAlerts();
+                                                    },
+                                                    child: Container(
+                                                      padding: const EdgeInsets.all(10),
+                                                      decoration: BoxDecoration(
+                                                        color: CSAppColors.surface,
+                                                        borderRadius: BorderRadius.circular(8),
+                                                        border: Border.all(color: color.withValues(alpha: 0.5)),
+                                                      ),
+                                                      child: Row(
+                                                        children: [
+                                                          Icon(isIll ? Icons.person_off : Icons.event_seat, color: color, size: 20),
+                                                          const SizedBox(width: 8),
+                                                          Expanded(
+                                                            child: Column(
+                                                              crossAxisAlignment: CrossAxisAlignment.start,
+                                                              children: [
+                                                                Text(title, style: TextStyle(color: color, fontWeight: FontWeight.bold, fontSize: 12)),
+                                                                Text(
+                                                                  'Vị trí ghế: $seat${tier == "VIP" ? " (Hạng VIP)" : (tier == "COUPLE" ? " (Ghế đôi)" : " (Hạng Thường)")}',
+                                                                  style: TextStyle(fontSize: 11, color: CSAppColors.muted),
+                                                                ),
+                                                              ],
+                                                            ),
+                                                          ),
+                                                          Icon(Icons.arrow_forward_ios, size: 12, color: CSAppColors.muted),
+                                                        ],
+                                                      ),
+                                                    ),
+                                                  ),
+                                                );
+                                              }),
+                                            ],
                                           ),
                                         ),
                                     ],
                                   ),
                                 ),
                               );
-                            }).toList(),
+                            }),
+                            ],
                           ),
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSourceFilterChip({
+    required String id,
+    required String label,
+    required IconData icon,
+    required Color activeColor,
+  }) {
+    final bool selected = _sourceFilter == id;
+    return InkWell(
+      onTap: () => setState(() => _sourceFilter = id),
+      borderRadius: BorderRadius.circular(999),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected
+              ? activeColor.withValues(alpha: 0.16)
+              : CSAppColors.surfaceStrong,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: selected ? activeColor : CSAppColors.border,
+            width: selected ? 1.4 : 1.0,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 13,
+              color: selected ? activeColor : CSAppColors.muted,
+            ),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                color: selected ? activeColor : CSAppColors.textSecondary,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCleanManualScanBanner(Map<String, dynamic> summary) {
+    final roomName = _formatRoomName(summary['room_id']?.toString());
+    final showId = summary['show_id']?.toString() ?? '';
+    final showTime = showId.contains('T') ? showId.split('T')[1] : showId;
+    final people = summary['detected_people'] ?? 0;
+    final tickets = summary['scanned_tickets'] ?? 0;
+    final scannedAt = _formatShortTime(summary['scanned_at']?.toString());
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: CSAppColors.success.withValues(alpha: 0.1),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: CSAppColors.success.withValues(alpha: 0.55),
+            width: 1.4,
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0284C7).withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: const Color(0xFF0284C7).withValues(alpha: 0.6),
+                    ),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.person_rounded, size: 11, color: Color(0xFF0284C7)),
+                      SizedBox(width: 4),
+                      Text(
+                        'Kết quả của bạn',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFF0284C7),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    scannedAt.isNotEmpty ? 'Quét lúc $scannedAt' : 'Vừa quét xong',
+                    style: TextStyle(fontSize: 10.5, color: CSAppColors.muted),
+                  ),
+                ),
+                InkWell(
+                  onTap: () {
+                    ApiClient.dismissLastManualScanSummary();
+                    setState(() {});
+                  },
+                  child: Icon(Icons.close, size: 16, color: CSAppColors.muted),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                const Icon(Icons.verified_outlined, color: CSAppColors.success, size: 20),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '$roomName • Suất $showTime: Khớp 100% (0 vi phạm)',
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w800,
+                      fontSize: 13,
+                      color: CSAppColors.success,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Trong rạp: $people người  •  Vé đã quét: $tickets vé',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: CSAppColors.textPrimary,
+              ),
+            ),
+          ],
         ),
       ),
     );
