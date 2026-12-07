@@ -46,14 +46,16 @@ export const getStoredUser = () => {
     }
     // Kiểm tra hạn dùng (exp) của Bearer Token ngay phía Client
     const parts = token.split('.');
-    if (parts.length === 2) {
-      const b64 = parts[0].replace(/-/g, '+').replace(/_/g, '/');
-      const payload = JSON.parse(atob(b64));
-      if (payload.exp && payload.exp * 1000 <= Date.now()) {
-        localStorage.removeItem(AUTH_TOKEN_KEY);
-        localStorage.removeItem(AUTH_USER_KEY);
-        return null;
-      }
+    const encodedPayload = parts.length === 3 ? parts[1] : parts.length === 2 ? parts[0] : null;
+    if (!encodedPayload) {
+      logoutUser();
+      return null;
+    }
+    const b64 = encodedPayload.replace(/-/g, '+').replace(/_/g, '/');
+    const payload = JSON.parse(atob(b64));
+    if (!Number.isInteger(payload.exp) || payload.exp * 1000 <= Date.now()) {
+      logoutUser();
+      return null;
     }
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.role !== 'Quản lý') {
@@ -63,6 +65,7 @@ export const getStoredUser = () => {
     }
     return parsed;
   } catch {
+    logoutUser();
     return null;
   }
 };
@@ -127,17 +130,20 @@ export const loginUser = async (username, password) => {
 
 export { API_BASE };
 
-export const analyzeRoom = async (roomId, showId, imageFile, triggerSource = 'MANUAL') => {
+export const analyzeRoom = async (roomId, showId, imageFile, triggerSource = 'MANUAL', detectPhoneUsage = false) => {
   const formData = new FormData();
   formData.append('room_id', roomId);
   formData.append('show_id', showId);
   formData.append('trigger_source', triggerSource);
   formData.append('image', imageFile);
+  const scanId = globalThis.crypto?.randomUUID?.();
+  if (scanId) formData.append('scan_id', scanId);
+  if (detectPhoneUsage) formData.append('detect_phone_usage', 'true');
   const res = await api.post('/api/v1/analyze', formData);
   return res.data;
 };
 
-export const triggerPreShowScan = async (roomId, showId, offsetMinutes = -3) => {
+export const triggerScheduledScan = async (roomId, showId, offsetMinutes = -3) => {
   const res = await api.post('/api/v1/scheduler/trigger_pre_show', {
     room_id: roomId,
     show_id: showId,
@@ -178,9 +184,12 @@ export const getAlertSnapshotUrl = (roomId, showId = null, mode = 'annotated', v
   return `${API_BASE}/api/v1/alerts/snapshot/${encodeURIComponent(roomId)}?${qs.toString()}`;
 };
 
-export const scanRoomNow = async (roomId, showId) => {
+export const scanRoomNow = async (roomId, showId, detectPhoneUsage = false) => {
+  const scanId = globalThis.crypto?.randomUUID?.();
   const res = await api.post(`/api/v1/rooms/${encodeURIComponent(roomId)}/scan_now`, {
     show_id: showId,
+    ...(scanId ? { scan_id: scanId } : {}),
+    ...(detectPhoneUsage ? { detect_phone_usage: true } : {}),
   });
   return res.data;
 };

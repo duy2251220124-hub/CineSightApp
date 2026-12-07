@@ -2,15 +2,18 @@
 
 Sử dụng thuật toán PBKDF2-HMAC-SHA256 (100,000 vòng lặp) kèm Salt ngẫu nhiên 16 bytes
 và so sánh chống tấn công thời gian (Timing-Attack Resistant) bằng `hmac.compare_digest`.
-Chỉ dùng thư viện chuẩn của Python (`hashlib`, `hmac`, `secrets`), không phụ thuộc thư viện ngoài.
 """
 import base64
 import hashlib
 import hmac
-import json
 import os
+import re
 import secrets
 import time
+
+import jwt
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 ALGORITHM = "pbkdf2_sha256"
 DEFAULT_ITERATIONS = 100_000
@@ -73,8 +76,7 @@ def verify_password(plain_password: str, stored_password: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Token phiên đăng nhập (HMAC-SHA256, dạng JWT rút gọn, chỉ dùng thư viện chuẩn)
-# Định dạng: base64url(payload_json) + "." + base64url(HMAC-SHA256(payload))
+# Token JWT cho phiên đăng nhập.
 # ---------------------------------------------------------------------------
 TOKEN_TTL_HOURS_DEFAULT = 48
 _SECRET_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".auth_secret")
@@ -115,87 +117,85 @@ def _token_ttl_seconds() -> int:
     return int(hours * 3600)
 
 
+JWT_ISSUER = "CineSight"
+JWT_AUDIENCE = "cinesight-api"
+
+
 def create_token(user_id: int, now: float = None) -> str:
-    """Tạo token cho nhân viên. Token chỉ chứa id; vai trò luôn được tra lại từ CSDL
-    ở mỗi request nên đổi vai trò hoặc xóa nhân viên có hiệu lực ngay."""
+    """Ký JWT định danh nhân viên. Quyền luôn được tra lại từ CSDL."""
     issued = int(now if now is not None else time.time())
-    payload = {"sub": int(user_id), "iat": issued, "exp": issued + _token_ttl_seconds()}
-    body = _b64e(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-    sig = _b64e(hmac.new(get_secret(), body.encode("ascii"), hashlib.sha256).digest())
-    return f"{body}.{sig}"
+    return jwt.encode(
+        {"sub": str(user_id), "iat": issued, "exp": issued + _token_ttl_seconds(),
+         "iss": JWT_ISSUER, "aud": JWT_AUDIENCE},
+        get_secret(),
+        algorithm="HS256",
+    )
 
 
-def verify_token(token: str, now: float = None):
-    """Trả về user_id (int) nếu token hợp lệ và chưa hết hạn, ngược lại trả None."""
-    if not token or not isinstance(token, str) or token.count(".") != 1:
+def verify_token(token: str, now: float = None) -> int | None:
+    """Trả mã nhân viên nếu chữ ký và thời hạn JWT hợp lệ."""
+    if not isinstance(token, str) or not token:
         return None
-    body, sig = token.split(".")
+    options = {"require": ["sub", "iat", "exp", "iss", "aud"]}
+    if now is not None:
+        options.update(verify_exp=False, verify_iat=False)
     try:
-        expected = _b64e(hmac.new(get_secret(), body.encode("ascii"), hashlib.sha256).digest())
-        if not hmac.compare_digest(sig, expected):
+        payload = jwt.decode(
+            token, get_secret(), algorithms=["HS256"],
+            issuer=JWT_ISSUER, audience=JWT_AUDIENCE, options=options,
+        )
+        if type(payload["iat"]) is not int or type(payload["exp"]) is not int:
             return None
-        payload = json.loads(_b64d(body).decode("utf-8"))
-        current = now if now is not None else time.time()
-        if int(payload["exp"]) <= current:
+        if not payload["iat"] < payload["exp"]:
             return None
-        return int(payload["sub"])
-    except Exception:
+        if now is not None and not payload["iat"] <= now < payload["exp"]:
+            return None
+        user_id = int(payload["sub"])
+        return user_id if user_id > 0 else None
+    except (jwt.InvalidTokenError, ValueError, TypeError):
         return None
 
 
-# ---------------------------------------------------------------------------
-# Chữ ký số HMAC-SHA256 cho mã QR vé điện tử (Chống vé giả mạo Offline & Online)
-# Canonical message: "{clean_room}|{clean_show}|{clean_ticket}|{clean_seat}"
-# ---------------------------------------------------------------------------
-import re as _re
-
-QR_HMAC_SECRET_DEFAULT = "CINESIGHT_QR_HMAC_2026_SECRET_KEY"
+QR_SIGNATURE_PREFIX = "ed25519."
 
 
-def get_qr_secret() -> bytes:
-    val = os.environ.get("CINESIGHT_QR_SECRET", QR_HMAC_SECRET_DEFAULT).strip()
-    return (val or QR_HMAC_SECRET_DEFAULT).encode("utf-8")
+def _ticket_signing_key() -> Ed25519PrivateKey:
+    # Khóa riêng cho vé được dẫn xuất từ bí mật máy chủ với nhãn riêng.
+    seed = hmac.digest(get_secret(), b"CineSight/tickets/Ed25519/v1", "sha256")
+    return Ed25519PrivateKey.from_private_bytes(seed)
 
 
-def _normalize_qr_seat(seat: str) -> str:
-    m = _re.match(r"([a-zA-Z]+)\s*(\d+)", str(seat or "").strip())
-    if m:
-        return f"{m.group(1).upper()}{int(m.group(2)):02d}"
-    return str(seat or "").strip().upper()
+def get_ticket_qr_public_key() -> str:
+    return _b64e(_ticket_signing_key().public_key().public_bytes_raw())
 
 
-def _normalize_qr_room(room: str) -> str:
-    r = str(room or "").strip().lower().replace("seats_config_", "")
-    if r.isdigit():
-        return f"room{r}"
-    return r
+def _ticket_qr_message(room: str, show: str, ticket: str, seat: str) -> bytes:
+    clean_room = str(room or "").strip().lower().replace("seats_config_", "")
+    if clean_room.isdigit():
+        clean_room = f"room{clean_room}"
+    clean_seat = str(seat or "").strip().upper()
+    match = re.fullmatch(r"([A-Z]+)\s*(\d+)", clean_seat)
+    if match:
+        clean_seat = f"{match[1]}{int(match[2]):02d}"
+    return f"{clean_room}|{str(show or '').strip()}|{str(ticket or '').strip()}|{clean_seat}".encode("utf-8")
 
 
 def sign_ticket_qr(room: str, show: str, ticket: str, seat: str) -> str:
-    """Tạo chữ ký số HMAC-SHA256 (16 ký tự hex đầu = 64-bit MAC) cho thông tin vé QR."""
-    clean_room = _normalize_qr_room(room)
-    clean_show = str(show or "").strip()
-    clean_ticket = str(ticket or "").strip()
-    clean_seat = _normalize_qr_seat(seat)
-    canonical = f"{clean_room}|{clean_show}|{clean_ticket}|{clean_seat}"
-    full_hex = hmac.new(get_qr_secret(), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
-    return full_hex[:16]
+    signature = _ticket_signing_key().sign(_ticket_qr_message(room, show, ticket, seat))
+    return QR_SIGNATURE_PREFIX + _b64e(signature)
 
 
 def verify_ticket_qr_signature(room: str, show: str, ticket: str, seat: str, signature: str) -> bool:
-    """Xác thực chữ ký số HMAC-SHA256 trên mã QR vé (chống tấn công đo thời gian)."""
-    if not signature or not isinstance(signature, str):
+    if not isinstance(signature, str) or not signature.startswith(QR_SIGNATURE_PREFIX):
         return False
-    given = signature.strip().lower()
-    clean_room = _normalize_qr_room(room)
-    clean_show = str(show or "").strip()
-    clean_ticket = str(ticket or "").strip()
-    clean_seat = _normalize_qr_seat(seat)
-    canonical = f"{clean_room}|{clean_show}|{clean_ticket}|{clean_seat}"
-    full_hex = hmac.new(get_qr_secret(), canonical.encode("utf-8"), hashlib.sha256).hexdigest().lower()
-    if len(given) == 16:
-        return hmac.compare_digest(given, full_hex[:16])
-    if len(given) == 64:
-        return hmac.compare_digest(given, full_hex)
-    return False
-
+    encoded = signature[len(QR_SIGNATURE_PREFIX):]
+    if len(encoded) != 86:
+        return False
+    try:
+        signed = _b64d(encoded)
+        if _b64e(signed) != encoded:
+            return False
+        _ticket_signing_key().public_key().verify(signed, _ticket_qr_message(room, show, ticket, seat))
+        return True
+    except (InvalidSignature, ValueError):
+        return False

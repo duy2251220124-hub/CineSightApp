@@ -2,10 +2,11 @@ import sqlite3
 import os
 import json
 import datetime
+from contextlib import closing
 from security import hash_password, verify_password, verify_ticket_qr_signature
-from seat_mapper import get_seat_tier, normalize_seat
+from seat_mapper import get_seat_tier, normalize_seat, suggest_seat_change, vip_seat_change_compat
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "cinesight.db")
+DB_PATH = os.environ.get("CINESIGHT_DB_PATH") or os.path.join(os.path.dirname(__file__), "cinesight.db")
 
 _TZ_VN = datetime.timezone(datetime.timedelta(hours=7))
 
@@ -136,7 +137,8 @@ def init_db():
 
 def _run_init_db(conn):
     cursor = conn.cursor()
-    now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    cursor.execute("BEGIN IMMEDIATE")
+    now_iso = datetime.datetime.now(_TZ_VN).isoformat(timespec="seconds")
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS rooms (
@@ -281,6 +283,26 @@ def _run_init_db(conn):
         cursor.execute("ALTER TABLE tickets ADD COLUMN scanned_at TEXT NULL")
     if "source" not in ticket_cols:
         cursor.execute("ALTER TABLE tickets ADD COLUMN source TEXT DEFAULT 'QR_SCAN'")
+    if not cursor.execute("SELECT 1 FROM sqlite_master WHERE name='uq_ticket_show_seat'").fetchone():
+        seats_seen = set()
+        corrections = []
+        for room, show, ticket, raw_seat in cursor.execute(
+            "SELECT room_id, show_id, ticket_id, seat_id FROM tickets"
+        ).fetchall():
+            seat = normalize_seat(raw_seat)
+            identity = (room, show, seat)
+            if identity in seats_seen:
+                raise ValueError("Tồn tại nhiều vé cho một ghế trong cùng suất. Cần đối chiếu dữ liệu trước khi thêm ràng buộc.")
+            seats_seen.add(identity)
+            if seat != raw_seat:
+                corrections.append((seat, room, show, ticket))
+        cursor.executemany(
+            "UPDATE tickets SET seat_id=? WHERE room_id=? AND show_id=? AND ticket_id=?",
+            corrections,
+        )
+        cursor.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_ticket_show_seat ON tickets(room_id, show_id, seat_id)"
+        )
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS alerts (
@@ -418,6 +440,37 @@ def _run_init_db(conn):
         cursor.execute("ALTER TABLE ai_inference_logs ADD COLUMN mapping_time_ms REAL NULL")
     if "trigger_source" not in log_cols:
         cursor.execute("ALTER TABLE ai_inference_logs ADD COLUMN trigger_source TEXT NOT NULL DEFAULT 'MANUAL'")
+    if "scan_id" not in log_cols:
+        cursor.execute("ALTER TABLE ai_inference_logs ADD COLUMN scan_id TEXT")
+    if "request_digest" not in log_cols:
+        cursor.execute("ALTER TABLE ai_inference_logs ADD COLUMN request_digest TEXT")
+    if "response_json" not in log_cols:
+        cursor.execute("ALTER TABLE ai_inference_logs ADD COLUMN response_json TEXT")
+    cursor.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_inference_scan ON ai_inference_logs(room_id, show_id, scan_id)"
+    )
+    if not cursor.execute("SELECT 1 FROM sqlite_master WHERE name='uq_open_alert_seat'").fetchone():
+        cursor.execute(
+            """
+            WITH ranked AS (
+                SELECT id, ROW_NUMBER() OVER (
+                    PARTITION BY room_id, show_id, alert_type, COALESCE(seat_id, '')
+                    ORDER BY timestamp DESC, id DESC
+                ) AS position
+                FROM alerts WHERE resolved=0
+            )
+            UPDATE alerts
+            SET resolved=1, resolution='duplicate_consolidated', resolved_at=?
+            WHERE id IN (SELECT id FROM ranked WHERE position > 1)
+            """,
+            (now_iso,),
+        )
+        cursor.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_open_alert_seat
+            ON alerts(room_id, show_id, alert_type, COALESCE(seat_id, '')) WHERE resolved=0
+            """
+        )
 
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_ai_logs_room_show ON ai_inference_logs(room_id, show_id)"
@@ -437,7 +490,7 @@ def save_tickets(
     require_signature: bool = True,
 ) -> dict:
     """Lưu danh sách vé đã soát (Tập A) kèm kiểm tra:
-    - Chữ ký số HMAC-SHA256 (`sig`) chống vé giả mạo (Lỗi 1.1).
+    - Chữ ký số Ed25519 (`sig`) chống vé giả mạo.
     - Xung đột quét trùng ghế/vé từ nhiều thiết bị khi Offline đồng bộ lên (Lỗi 1.2).
     """
     now_iso = datetime.datetime.now(_TZ_VN).isoformat(timespec="seconds")
@@ -448,6 +501,7 @@ def save_tickets(
     forged_tickets = []
     try:
         cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
         clean_room = _require_showtime_exists(cursor, room_id, show_id)
         clean_show = str(show_id).strip()
         for t in (tickets or []):
@@ -455,21 +509,19 @@ def save_tickets(
             s_id = normalize_seat(t.get("seat") or "")
             if not t_id or not s_id:
                 continue
-            s_tier = str(t.get("tier") or get_seat_tier(s_id, clean_room)).upper()
-            if s_tier not in ("STANDARD", "VIP"):
-                s_tier = get_seat_tier(s_id, clean_room)
+            s_tier = get_seat_tier(s_id, clean_room)
             sig = str(t.get("sig") or "").strip()
             t_dev = str(t.get("device_id") or device_id or "").strip() or None
             t_time = str(t.get("scanned_at") or now_iso).strip()
 
-            # 1. Xác thực chữ ký số HMAC-SHA256 nếu có cung cấp sig hoặc bắt buộc require_signature
+            # Xác thực chữ ký nếu có cung cấp sig hoặc bắt buộc require_signature.
             if sig or require_signature:
                 if not verify_ticket_qr_signature(clean_room, clean_show, t_id, s_id, sig):
                     forged_info = {
                         "ticket": t_id,
                         "seat": s_id,
                         "device_id": t_dev,
-                        "reason": "invalid_hmac_signature",
+                        "reason": "invalid_qr_signature",
                     }
                     forged_tickets.append(forged_info)
                     # Tạo cảnh báo vé giả mạo trên Dashboard SOC
@@ -508,7 +560,7 @@ def save_tickets(
                 )
                 saved_count += 1
             else:
-                ex = existing_rows[0]
+                ex = next((row for row in existing_rows if row["ticket_id"] == t_id), existing_rows[0])
                 ex_ticket = ex["ticket_id"]
                 ex_seat = ex["seat_id"]
                 ex_dev = ex["device_id"]
@@ -517,15 +569,13 @@ def save_tickets(
                 # Nếu ghế được tạo tự động từ 'ticket_verified' trước đó và nay vé thật đồng bộ lên -> nâng cấp sang QR_SCAN
                 if ex_source == "MANUAL_VERIFIED" and ex_seat == s_id:
                     cursor.execute(
-                        "DELETE FROM tickets WHERE room_id=? AND show_id=? AND ticket_id=?",
-                        (clean_room, clean_show, ex_ticket),
-                    )
-                    cursor.execute(
                         """
-                        INSERT OR REPLACE INTO tickets (room_id, show_id, ticket_id, seat_id, seat_tier, signature, device_id, scanned_by_id, scanned_at, source)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'QR_SCAN')
+                        UPDATE tickets
+                        SET ticket_id=?, seat_tier=?, signature=?, device_id=?,
+                            scanned_by_id=?, scanned_at=?, source='QR_SCAN'
+                        WHERE room_id=? AND show_id=? AND ticket_id=?
                         """,
-                        (clean_room, clean_show, t_id, s_id, s_tier, sig or None, t_dev, scanned_by_id, t_time),
+                        (t_id, s_tier, sig or None, t_dev, scanned_by_id, t_time, clean_room, clean_show, ex_ticket),
                     )
                     cursor.execute(
                         """
@@ -539,11 +589,12 @@ def save_tickets(
                     continue
 
                 is_different_ticket_same_seat = (ex_seat == s_id and ex_ticket != t_id)
+                is_different_seat_same_ticket = (ex_ticket == t_id and ex_seat != s_id)
                 is_different_device_same_ticket = (
                     ex_ticket == t_id and ex_dev and t_dev and ex_dev != t_dev
                 )
 
-                if is_different_ticket_same_seat or is_different_device_same_ticket:
+                if is_different_ticket_same_seat or is_different_seat_same_ticket or is_different_device_same_ticket:
                     conflict_info = {
                         "seat": s_id,
                         "ticket": t_id,
@@ -552,7 +603,7 @@ def save_tickets(
                         "existing_device_id": ex_dev,
                         "reason": "different_ticket_same_seat"
                         if is_different_ticket_same_seat
-                        else "duplicate_scan_multi_device",
+                        else ("different_seat_same_ticket" if is_different_seat_same_ticket else "duplicate_scan_multi_device"),
                     }
                     conflicts.append(conflict_info)
                     cursor.execute(
@@ -634,6 +685,40 @@ def clear_alerts(room_id: str = None, show_id: str = None):
     finally:
         conn.close()
 
+def _upsert_open_alerts(
+    cursor, room_id, show_id, alert_type, seats, details_by_seat,
+    trigger_source, triggered_by_id, triggered_by_name,
+):
+    now_iso = datetime.datetime.now(_TZ_VN).isoformat()
+    for raw_seat in seats:
+        seat = normalize_seat(raw_seat) if raw_seat is not None else None
+        detail = (details_by_seat or {}).get(raw_seat)
+        if detail is None and seat is not None:
+            detail = {"seat_tier": get_seat_tier(seat, room_id)}
+        if isinstance(detail, (dict, list)):
+            detail = json.dumps(detail, ensure_ascii=False)
+        elif detail is not None:
+            detail = str(detail)
+        cursor.execute(
+            """
+            INSERT INTO alerts (room_id, show_id, alert_type, seat_id, timestamp, detail,
+                                trigger_source, triggered_by_id, triggered_by_name)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT DO UPDATE SET
+                detail=COALESCE(excluded.detail, alerts.detail),
+                timestamp=CASE WHEN excluded.trigger_source IS NOT NULL
+                               THEN excluded.timestamp ELSE alerts.timestamp END,
+                triggered_by_id=CASE WHEN excluded.trigger_source IS NOT NULL
+                                     THEN excluded.triggered_by_id ELSE alerts.triggered_by_id END,
+                triggered_by_name=CASE WHEN excluded.trigger_source IS NOT NULL
+                                       THEN excluded.triggered_by_name ELSE alerts.triggered_by_name END,
+                trigger_source=COALESCE(excluded.trigger_source, alerts.trigger_source)
+            """,
+            (room_id, show_id, alert_type, seat, now_iso, detail, trigger_source,
+             triggered_by_id, triggered_by_name),
+        )
+
+
 def save_alerts(
     room_id: str,
     show_id: str,
@@ -644,93 +729,50 @@ def save_alerts(
     triggered_by_id: int = None,
     triggered_by_name: str = None,
 ):
-    current_time = datetime.datetime.now().astimezone().isoformat()
-    clean_source = (
-        str(trigger_source).strip().upper()
-        if isinstance(trigger_source, str) and trigger_source.strip()
-        else None
-    )
-    clean_by_name = (
-        str(triggered_by_name).strip()
-        if isinstance(triggered_by_name, str) and triggered_by_name.strip()
-        else None
-    )
-    conn = _connect()
-    try:
+    with closing(_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         clean_room = _require_showtime_exists(cursor, room_id, show_id)
-        details_map = details_by_seat or {}
-        # Chỉ lưu nếu ghế chưa có cảnh báo chưa giải quyết; nếu đã tồn tại thì cập nhật chi tiết & nguồn kích hoạt mới nhất
-        for seat in seats:
-            detail_val = details_map.get(seat)
-            if isinstance(detail_val, (dict, list)):
-                detail_str = json.dumps(detail_val, ensure_ascii=False)
-            elif detail_val is not None:
-                detail_str = str(detail_val)
-            elif seat is not None:
-                detail_str = json.dumps({"seat_tier": get_seat_tier(seat, clean_room)}, ensure_ascii=False)
-            else:
-                detail_str = None
+        _upsert_open_alerts(
+            cursor, clean_room, str(show_id).strip(), alert_type, seats, details_by_seat,
+            str(trigger_source).strip().upper() if trigger_source else None,
+            triggered_by_id, str(triggered_by_name).strip() if triggered_by_name else None,
+        )
 
-            if seat is None:
-                cursor.execute(
-                    "SELECT id FROM alerts WHERE room_id=? AND show_id=? AND seat_id IS NULL AND alert_type=? AND resolved=0",
-                    (clean_room, show_id, alert_type),
-                )
-            else:
-                cursor.execute(
-                    "SELECT id FROM alerts WHERE room_id=? AND show_id=? AND seat_id=? AND alert_type=? AND resolved=0",
-                    (clean_room, show_id, seat, alert_type),
-                )
-            existing = cursor.fetchone()
-            if not existing:
-                cursor.execute(
-                    """
-                    INSERT INTO alerts (
-                        room_id, show_id, alert_type, seat_id, timestamp, detail,
-                        trigger_source, triggered_by_id, triggered_by_name
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        clean_room,
-                        show_id,
-                        alert_type,
-                        seat,
-                        current_time,
-                        detail_str,
-                        clean_source,
-                        triggered_by_id,
-                        clean_by_name,
-                    ),
-                )
-            else:
-                if clean_source is not None:
-                    if detail_str:
-                        cursor.execute(
-                            """
-                            UPDATE alerts
-                            SET detail=?, timestamp=?, trigger_source=?, triggered_by_id=?, triggered_by_name=?
-                            WHERE id=?
-                            """,
-                            (detail_str, current_time, clean_source, triggered_by_id, clean_by_name, existing[0]),
-                        )
-                    else:
-                        cursor.execute(
-                            """
-                            UPDATE alerts
-                            SET timestamp=?, trigger_source=?, triggered_by_id=?, triggered_by_name=?
-                            WHERE id=?
-                            """,
-                            (current_time, clean_source, triggered_by_id, clean_by_name, existing[0]),
-                        )
-                elif detail_str:
-                    cursor.execute(
-                        "UPDATE alerts SET detail=? WHERE id=?",
-                        (detail_str, existing[0]),
-                    )
-        conn.commit()
-    finally:
-        conn.close()
+
+def _refresh_showtime_alerts(
+    cursor, room_id, show_id, alert_result, trigger_source, triggered_by_id, triggered_by_name,
+):
+    expected = {
+        "illegal_occupant": set(alert_result.get("illegal_occupants") or []),
+        "missing_guest": set(alert_result.get("missing_guests") or []),
+        "over_capacity": {None} if alert_result.get("over_capacity") else set(),
+    }
+    if "phone_usage_seats" in alert_result:
+        expected["suspected_phone_usage"] = set(alert_result.get("phone_usage_seats") or [])
+
+    rows = cursor.execute(
+        "SELECT id, alert_type, seat_id FROM alerts WHERE room_id=? AND show_id=? AND resolved=0",
+        (room_id, show_id),
+    ).fetchall()
+    now_iso = datetime.datetime.now(_TZ_VN).isoformat(timespec="seconds")
+    closing_rows = [
+        (now_iso, alert_id) for alert_id, alert_type, seat_id in rows
+        if alert_type in expected and seat_id not in expected[alert_type]
+    ]
+    cursor.executemany(
+        """
+        UPDATE alerts SET resolved=1, resolution='auto_resolved', resolved_at=?
+        WHERE id=? AND resolved=0
+        """,
+        closing_rows,
+    )
+    for alert_type, seats in expected.items():
+        _upsert_open_alerts(
+            cursor, room_id, show_id, alert_type, sorted(seats, key=lambda seat: seat or ""),
+            None, trigger_source, triggered_by_id, triggered_by_name,
+        )
+    return len(closing_rows)
 
 
 def refresh_showtime_alerts(
@@ -741,134 +783,38 @@ def refresh_showtime_alerts(
     triggered_by_id: int = None,
     triggered_by_name: str = None,
 ) -> dict:
-    """Quy tắc 15.5 (Idempotent Alert Refresh):
-    Khi phân tích lại cùng (room_id, show_id) ở mốc sau (VD: T-3 sau T-5):
-    - Tự động đóng (resolved = 1, resolution = 'auto_resolved') các cảnh báo đang mở (resolved = 0) nếu ghế đó nay đã hợp lệ.
-    - Lưu các cảnh báo mới phát sinh mà không tạo trùng lặp, kèm gắn nhãn VIP Seat Hopping nếu có.
-    """
-    now_iso = datetime.datetime.now(_TZ_VN).isoformat(timespec="seconds")
-    conn = _connect()
-    conn.row_factory = sqlite3.Row
-    auto_resolved = 0
-    try:
+    with closing(_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         clean_room = _require_showtime_exists(cursor, room_id, show_id)
-        illegal_set = set(alert_result.get("illegal_occupants") or [])
-        missing_set = set(alert_result.get("missing_guests") or [])
-        over_cap = bool(alert_result.get("over_capacity"))
-
-        open_rows = cursor.execute(
-            "SELECT id, alert_type, seat_id FROM alerts WHERE room_id=? AND show_id=? AND resolved=0",
-            (clean_room, str(show_id).strip()),
-        ).fetchall()
-
-        ids_to_resolve = []
-        for r in open_rows:
-            atype = r["alert_type"]
-            sid = r["seat_id"]
-            if atype == "illegal_occupant" and sid not in illegal_set:
-                ids_to_resolve.append(r["id"])
-            elif atype == "missing_guest" and sid not in missing_set:
-                ids_to_resolve.append(r["id"])
-            elif atype == "over_capacity" and not over_cap:
-                ids_to_resolve.append(r["id"])
-
-        if ids_to_resolve:
-            placeholders = ",".join("?" for _ in ids_to_resolve)
-            cursor.execute(
-                f"UPDATE alerts SET resolved = 1, resolution = 'auto_resolved', resolved_at = ? WHERE id IN ({placeholders})",
-                (now_iso, *ids_to_resolve),
-            )
-            auto_resolved = len(ids_to_resolve)
-        conn.commit()
-    finally:
-        conn.close()
-
-    hopping_list = alert_result.get("vip_seat_hopping") or []
-    illegal_details = {}
-    missing_details = {}
-    for s in (alert_result.get("illegal_occupants") or []):
-        illegal_details[s] = {"seat_tier": get_seat_tier(s, room_id)}
-    for s in (alert_result.get("missing_guests") or []):
-        missing_details[s] = {"seat_tier": get_seat_tier(s, room_id)}
-    for h in hopping_list:
-        to_vip = h.get("to_seat")
-        from_std = h.get("from_seat")
-        if to_vip:
-            illegal_details[to_vip] = {
-                "seat_tier": "VIP",
-                "suspected_type": "vip_seat_hopping",
-                "hopping_from": from_std,
-                "same_headcount": bool(h.get("same_headcount")),
-                "message": h.get("message") or f"Nghi vấn khách tự ý chuyển từ ghế Thường {from_std} lên ghế VIP {to_vip}",
-            }
-        if from_std:
-            missing_details[from_std] = {
-                "seat_tier": "STANDARD",
-                "suspected_type": "vip_seat_hopping",
-                "hopping_to": to_vip,
-                "same_headcount": bool(h.get("same_headcount")),
-                "message": h.get("message") or f"Nghi vấn khách rời ghế Thường {from_std} lên ghế VIP {to_vip}",
-            }
-
-    if alert_result.get("illegal_occupants"):
-        save_alerts(
-            room_id,
-            show_id,
-            "illegal_occupant",
-            alert_result["illegal_occupants"],
-            details_by_seat=illegal_details,
-            trigger_source=trigger_source,
-            triggered_by_id=triggered_by_id,
-            triggered_by_name=triggered_by_name,
+        count = _refresh_showtime_alerts(
+            cursor, clean_room, str(show_id).strip(), alert_result,
+            str(trigger_source).strip().upper() if trigger_source else None,
+            triggered_by_id, triggered_by_name,
         )
-    if alert_result.get("missing_guests"):
-        save_alerts(
-            room_id,
-            show_id,
-            "missing_guest",
-            alert_result["missing_guests"],
-            details_by_seat=missing_details,
-            trigger_source=trigger_source,
-            triggered_by_id=triggered_by_id,
-            triggered_by_name=triggered_by_name,
-        )
-    if alert_result.get("over_capacity"):
-        save_alerts(
-            room_id,
-            show_id,
-            "over_capacity",
-            [None],
-            trigger_source=trigger_source,
-            triggered_by_id=triggered_by_id,
-            triggered_by_name=triggered_by_name,
-        )
+    return {"auto_resolved_count": count, "vip_seat_hopping": alert_result.get("vip_seat_hopping") or []}
 
-    return {"auto_resolved_count": auto_resolved, "vip_seat_hopping": hopping_list}
 
 def cleanup_finished_showtimes_alerts(cursor):
     """Đóng cảnh báo của suất đã kết thúc, giữ lượt quét thủ công từ Mobile hoặc Web trong 4 giờ."""
-    try:
-        now_dt = datetime.datetime.now(_TZ_VN)
-        now_iso = now_dt.isoformat()
-        manual_keep_cutoff = (now_dt - datetime.timedelta(hours=4)).isoformat()
-        cursor.execute("""
-            UPDATE alerts
-            SET resolved = 1
-            WHERE resolved = 0
-              AND NOT (
-                  COALESCE(trigger_source, '') IN (?, ?)
-                  AND timestamp >= ?
-              )
-              AND EXISTS (
-                  SELECT 1 FROM showtimes s
-                  WHERE s.room_id = alerts.room_id
-                    AND s.show_id = alerts.show_id
-                    AND s.end_at < ?
-              )
-        """, ("STAFF_MOBILE_MANUAL", "MANUAL_OVERRIDE", manual_keep_cutoff, now_iso))
-    except Exception:
-        pass
+    now_dt = datetime.datetime.now(_TZ_VN)
+    now_iso = now_dt.isoformat()
+    manual_keep_cutoff = (now_dt - datetime.timedelta(hours=4)).isoformat()
+    cursor.execute("""
+        UPDATE alerts
+        SET resolved = 1, resolution = 'showtime_finished', resolved_at = ?
+        WHERE resolved = 0
+          AND NOT (
+              COALESCE(trigger_source, '') IN (?, ?)
+              AND COALESCE(julianday(timestamp) >= julianday(?), 0)
+          )
+          AND EXISTS (
+              SELECT 1 FROM showtimes s
+              WHERE s.room_id = alerts.room_id
+                AND s.show_id = alerts.show_id
+                AND julianday(s.end_at) <= julianday(?)
+          )
+    """, (now_iso, "STAFF_MOBILE_MANUAL", "MANUAL_OVERRIDE", manual_keep_cutoff, now_iso))
 
 def get_active_alerts(room_id: str = None):
     clean_room = _normalize_room_id(room_id)
@@ -887,7 +833,7 @@ def get_active_alerts(room_id: str = None):
         conn.close()
     
     alerts_list = [dict(r) for r in rows]
-    # Gắn thêm context (số vé đã quét, số người AI đếm, chùm ghế vi phạm, hạng ghế & VIP Seat Hopping)
+    # Gắn thêm số liệu và gợi ý từ lượt quét cho từng cảnh báo.
     if alerts_list:
         try:
             grouped = get_grouped_active_alerts(room_id)
@@ -901,14 +847,20 @@ def get_active_alerts(room_id: str = None):
                         parsed_detail = json.loads(a["detail"]) if isinstance(a["detail"], str) else dict(a["detail"])
                     except Exception:
                         parsed_detail = {}
+                if not isinstance(parsed_detail, dict):
+                    parsed_detail = {}
                 a["detail_parsed"] = parsed_detail
                 a["suspected_type"] = parsed_detail.get("suspected_type")
                 a["hopping_from"] = parsed_detail.get("hopping_from")
                 a["hopping_to"] = parsed_detail.get("hopping_to")
                 a["hopping_message"] = parsed_detail.get("message")
+                a["possible_new_seat"] = None
 
                 g = meta_map.get((a.get("room_id"), a.get("show_id")))
                 if g:
+                    suggestion = g["seat_change_suggestion"]
+                    if a["alert_type"] == "missing_guest" and suggestion and sid == suggestion["from_seat"]:
+                        a["possible_new_seat"] = suggestion["to_seat"]
                     a["scanned_tickets_count"] = g["scanned_tickets_count"]
                     a["detected_people_count"] = g["detected_people_count"]
                     a["seat_alerts_count"] = g["seat_alerts_count"]
@@ -945,7 +897,7 @@ def get_grouped_active_alerts(room_id: str = None) -> list:
     1. scanned_tickets_count: Số vé đã quét của rạp này (Tập A)
     2. detected_people_count: Số người hiện có trong rạp (Camera AI đếm)
     3. all_alerted_seats: Danh sách các ghế được cảnh báo
-    4. vip_seat_hopping: Các cặp nghi vấn tự ý chuyển từ ghế Thường lên ghế VIP (Lỗi 4)
+    4. seat_change_suggestion: Gợi ý đổi ghế nếu lượt quét có đúng một cặp chênh lệch
     5. duplicate_scan_seats & forged_ticket_seats: Các ghế bị quét trùng đa thiết bị hoặc vé giả (Lỗi 1.1 & 1.2)
     """
     clean_room = _normalize_room_id(room_id)
@@ -982,6 +934,7 @@ def get_grouped_active_alerts(room_id: str = None) -> list:
                     "missing_seats": [],
                     "duplicate_scan_seats": [],
                     "forged_ticket_seats": [],
+                    "phone_usage_seats": [],
                     "over_capacity": False,
                     "raw_alerts": [],
                 }
@@ -1010,6 +963,8 @@ def get_grouped_active_alerts(room_id: str = None) -> list:
                     g["forged_ticket_seats"].append(sid)
             elif atype == "over_capacity":
                 g["over_capacity"] = True
+            elif atype == "suspected_phone_usage" and sid and sid not in g["phone_usage_seats"]:
+                g["phone_usage_seats"].append(sid)
 
         result = []
         for (r_id, s_id), g in groups.items():
@@ -1023,7 +978,7 @@ def get_grouped_active_alerts(room_id: str = None) -> list:
             # 2. Số người hiện có trong rạp & nguồn kích hoạt mới nhất (từ log AI mới nhất của suất này)
             cursor.execute(
                 """
-                SELECT detected_heads_count, mapped_seats_count, trigger_source
+                SELECT detected_heads_count, mapped_seats_count, trigger_source, missing_count, illegal_count
                 FROM ai_inference_logs
                 WHERE room_id = ? AND show_id = ?
                 ORDER BY id DESC LIMIT 1
@@ -1042,23 +997,15 @@ def get_grouped_active_alerts(room_id: str = None) -> list:
             g["missing_seats"].sort()
             g["duplicate_scan_seats"].sort()
             g["forged_ticket_seats"].sort()
+            g["phone_usage_seats"].sort()
             all_seats = list(dict.fromkeys(
-                g["illegal_seats"] + g["missing_seats"] + g["duplicate_scan_seats"] + g["forged_ticket_seats"]
+                g["illegal_seats"] + g["missing_seats"] + g["duplicate_scan_seats"] + g["forged_ticket_seats"] + g["phone_usage_seats"]
             ))
 
-            # Suy luận VIP Seat Hopping trên tập ghế cảnh báo hiện hành của phòng
-            illegal_vip = [s for s in g["illegal_seats"] if get_seat_tier(s, r_id) == "VIP"]
-            missing_std = [s for s in g["missing_seats"] if get_seat_tier(s, r_id) == "STANDARD"]
-            vip_seat_hopping = []
-            for std_s, vip_s in zip(missing_std, illegal_vip):
-                vip_seat_hopping.append({
-                    "from_seat": std_s,
-                    "to_seat": vip_s,
-                    "from_tier": "STANDARD",
-                    "to_tier": "VIP",
-                    "same_headcount": detected_count == scanned_count,
-                    "message": f"Nghi vấn khách tự ý chuyển từ ghế Thường {std_s} lên ghế VIP {vip_s}",
-                })
+            # Đóng cảnh báo lẻ không tạo ra một dự đoán mới từ lượt quét nhiều chênh lệch.
+            suggestion = None
+            if log_row and log_row[3] == log_row[4] == 1:
+                suggestion = suggest_seat_change(g["missing_seats"], g["illegal_seats"])
 
             seat_alerts_count = len(all_seats)
             result.append({
@@ -1079,7 +1026,9 @@ def get_grouped_active_alerts(room_id: str = None) -> list:
                 "missing_seats": g["missing_seats"],
                 "duplicate_scan_seats": g["duplicate_scan_seats"],
                 "forged_ticket_seats": g["forged_ticket_seats"],
-                "vip_seat_hopping": vip_seat_hopping,
+                "phone_usage_seats": g["phone_usage_seats"],
+                "seat_change_suggestion": suggestion,
+                "vip_seat_hopping": vip_seat_change_compat(suggestion, r_id),
                 "all_alerted_seats": all_seats,
                 "over_capacity": g["over_capacity"],
             })
@@ -1127,8 +1076,9 @@ def resolve_room_alerts(
             UPDATE alerts
             SET resolved = 1, resolution = ?, resolved_by_id = ?, resolved_at = ?
             WHERE room_id = ? AND show_id = ? AND resolved = 0
+              AND (? != 'ticket_verified' OR alert_type != 'suspected_phone_usage')
             """,
-            (clean_res, resolver_id, now_iso, clean_room, clean_show),
+            (clean_res, resolver_id, now_iso, clean_room, clean_show, clean_res),
         )
         count = cursor.rowcount
         conn.commit()
@@ -1215,13 +1165,16 @@ def resolve_alert(
 
         if not single_only and r_id and s_id:
             cursor.execute(
-                "UPDATE alerts SET resolved=1, resolution=?, resolved_by_id=?, resolved_at=? WHERE room_id=? AND show_id=? AND resolved=0",
-                (clean_res, resolver_id, now_iso, r_id, s_id),
+                """UPDATE alerts SET resolved=1, resolution=?, resolved_by_id=?, resolved_at=?
+                   WHERE room_id=? AND show_id=? AND resolved=0
+                     AND (? != 'ticket_verified' OR alert_type != 'suspected_phone_usage')""",
+                (clean_res, resolver_id, now_iso, r_id, s_id, clean_res),
             )
         else:
             cursor.execute(
-                "UPDATE alerts SET resolved=1, resolution=?, resolved_by_id=?, resolved_at=? WHERE id=?",
-                (clean_res, resolver_id, now_iso, alert_id),
+                """UPDATE alerts SET resolved=1, resolution=?, resolved_by_id=?, resolved_at=?
+                   WHERE id=? AND (? != 'ticket_verified' OR alert_type != 'suspected_phone_usage')""",
+                (clean_res, resolver_id, now_iso, alert_id, clean_res),
             )
         conn.commit()
     finally:
@@ -1779,63 +1732,78 @@ def clear_resolved_incidents() -> int:
 
 
 
+def _scan_response(row, request_digest):
+    if row is None:
+        return None
+    if row[0] != request_digest:
+        raise ValueError("M? l??t qu?t ?? ???c d?ng cho d? li?u kh?c.")
+    return json.loads(row[1])
+
+
+def get_recorded_scan(room_id, show_id, scan_id, request_digest):
+    with closing(_connect()) as conn:
+        row = conn.execute(
+            """
+            SELECT request_digest, response_json FROM ai_inference_logs
+            WHERE room_id=? AND show_id=? AND scan_id=?
+            """,
+            (room_id, show_id, scan_id),
+        ).fetchone()
+    return _scan_response(row, request_digest)
+
+
 def save_inference_log(
     room_id: str,
     show_id: str,
     image_width: int,
     image_height: int,
-    total_seats: int,
-    booked_tickets_count: int,
-    detected_heads_count: int,
-    mapped_seats_count: int,
-    illegal_count: int,
-    missing_count: int,
-    over_capacity: bool,
-    inference_time_ms: float,
-    yolo_time_ms: float = None,
-    mapping_time_ms: float = None,
-    trigger_source: str = "MANUAL",
-) -> int:
-    """Lưu nhật ký phân tích AI (Audit & Performance Log) cho mỗi lần gọi /api/v1/analyze."""
-    conn = _connect()
-    try:
+    response: dict,
+    scan_id: str,
+    request_digest: str,
+    triggered_by_id: int = None,
+    triggered_by_name: str = None,
+) -> tuple[dict, bool]:
+    """L?u k?t qu?, l?m m?i c?nh b?o v? ??nh d?u l??t qu?t trong c?ng m?t giao d?ch."""
+    with closing(_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         cursor = conn.cursor()
         clean_room = _require_showtime_exists(cursor, room_id, show_id)
-        captured_at = datetime.datetime.now().astimezone().isoformat()
-        clean_source = str(trigger_source or "MANUAL").strip().upper()
+        clean_show = str(show_id).strip()
+        prior = cursor.execute(
+            """
+            SELECT request_digest, response_json FROM ai_inference_logs
+            WHERE room_id=? AND show_id=? AND scan_id=?
+            """,
+            (clean_room, clean_show, scan_id),
+        ).fetchone()
+        if prior is not None:
+            return _scan_response(prior, request_digest), False
+
+        source = response["trigger_source"]
+        alerts = response["alerts"]
+        summary = response["summary"]
+        summary["auto_resolved_alerts"] = _refresh_showtime_alerts(
+            cursor, clean_room, clean_show, alerts, source, triggered_by_id, triggered_by_name,
+        )
         cursor.execute(
             """
             INSERT INTO ai_inference_logs (
                 room_id, show_id, captured_at, image_width, image_height,
                 total_seats, booked_tickets_count, detected_heads_count, mapped_seats_count,
                 illegal_count, missing_count, over_capacity, inference_time_ms,
-                yolo_time_ms, mapping_time_ms, trigger_source
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                yolo_time_ms, mapping_time_ms, trigger_source, scan_id, request_digest, response_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                clean_room,
-                show_id,
-                captured_at,
-                int(image_width),
-                int(image_height),
-                int(total_seats),
-                int(booked_tickets_count),
-                int(detected_heads_count),
-                int(mapped_seats_count),
-                int(illegal_count),
-                int(missing_count),
-                1 if over_capacity else 0,
-                round(float(inference_time_ms), 2),
-                round(float(yolo_time_ms), 2) if yolo_time_ms is not None else None,
-                round(float(mapping_time_ms), 2) if mapping_time_ms is not None else None,
-                clean_source,
+                clean_room, clean_show, datetime.datetime.now(_TZ_VN).isoformat(timespec="seconds"),
+                image_width, image_height, summary["total_seats"], len(summary["tap_A_from_app"]),
+                summary["total_detected_people"], len(summary["tap_B_from_camera"]),
+                len(alerts["illegal_occupants"]), len(alerts["missing_guests"]), bool(alerts["over_capacity"]),
+                summary["inference_time_ms"], summary["yolo_time_ms"], summary["mapping_time_ms"], source,
+                scan_id, request_digest, json.dumps(response, ensure_ascii=False),
             ),
         )
-        log_id = cursor.lastrowid
-        conn.commit()
-        return log_id
-    finally:
-        conn.close()
+    return response, True
 
 
 def get_inference_logs(room_id: str = None, show_id: str = None, limit: int = 50):
@@ -1844,7 +1812,13 @@ def get_inference_logs(room_id: str = None, show_id: str = None, limit: int = 50
     conn.row_factory = sqlite3.Row
     try:
         cursor = conn.cursor()
-        query = "SELECT * FROM ai_inference_logs WHERE 1=1"
+        query = """
+            SELECT id, room_id, show_id, captured_at, image_width, image_height, total_seats,
+                   booked_tickets_count, detected_heads_count, mapped_seats_count,
+                   illegal_count, missing_count, over_capacity, inference_time_ms,
+                   yolo_time_ms, mapping_time_ms, trigger_source, scan_id
+            FROM ai_inference_logs WHERE 1=1
+        """
         params = []
         if room_id and str(room_id).lower() != "all":
             query += " AND room_id=?"
@@ -2364,7 +2338,7 @@ def get_room_seats_full(room_id: str, show_id: str = None) -> dict:
                 norm_type = str(a_type or "").strip().lower()
                 if norm_type == "missing_guest":
                     missing_set.add(ns)
-                else:
+                elif norm_type != "suspected_phone_usage":
                     warning_set.add(ns)
 
         # Sự cố hỏng ghế đang mở của phòng

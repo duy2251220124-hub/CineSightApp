@@ -500,11 +500,6 @@ export default function Dashboard() {
                     <span>🎟️ Số vé đã quét: <strong style={{ color: '#0F172A' }}>{g.scanned_tickets_count}</strong></span>
                     <span>👥 Số người hiện có: <strong style={{ color: '#0F172A' }}>{g.detected_people_count}</strong></span>
                     <span>⚠️ Ghế cảnh báo: <strong style={{ color: '#DC2626' }}>{g.all_alerted_seats.join(', ') || 'N/A'}</strong></span>
-                    {g.vip_seat_hopping && g.vip_seat_hopping.length > 0 && (
-                      <span style={{ color: '#B45309', fontWeight: 700 }}>
-                        🔄 VIP Seat Hopping: {g.vip_seat_hopping.map(p => `${p.from_seat} ➔ VIP ${p.to_seat}`).join(', ')}
-                      </span>
-                    )}
                     {g.duplicate_scan_seats && g.duplicate_scan_seats.length > 0 && (
                       <span style={{ color: '#991B1B', fontWeight: 700 }}>
                         ⚠️ Quét trùng đa thiết bị: {g.duplicate_scan_seats.join(', ')}
@@ -622,9 +617,7 @@ export default function Dashboard() {
                         fontWeight: 700
                       }}>
                         <UserX size={13} />
-                        {a.suspected_type === 'vip_seat_hopping'
-                          ? `🔄 Tự ý nâng hạng VIP (từ ghế Thường ${a.hopping_from})`
-                          : `Khách lậu (Chiếm ghế ${a.seat_tier === 'VIP' ? 'VIP' : 'Thường'} không vé)`}
+                        Ngồi không vé / Sai ghế
                       </span>
                     );
                   } else if (a.alert_type === 'duplicate_scan') {
@@ -665,6 +658,9 @@ export default function Dashboard() {
                         🚨 Vé giả mạo chữ ký số HMAC-SHA256
                       </span>
                     );
+                  } else if (a.alert_type === 'suspected_phone_usage') {
+                    rowClass = 'row-warning';
+                    issueBadge = <strong style={{ color: '#6D28D9' }}>Nghi dùng điện thoại</strong>;
                   } else if (a.alert_type === 'over_capacity') {
                     rowClass = 'row-capacity';
                     issueBadge = (
@@ -700,7 +696,7 @@ export default function Dashboard() {
                         fontWeight: 700
                       }}>
                         <UserMinus size={13} />
-                        Vắng mặt (Ghế trống đã bán)
+                        Ghế đã soát vé nhưng vắng người ngồi
                       </span>
                     );
                   }
@@ -735,6 +731,11 @@ export default function Dashboard() {
                       </td>
                       <td>
                         {issueBadge}
+                        {a.alert_type === 'missing_guest' && a.possible_new_seat && (
+                          <div style={{ marginTop: 4, fontSize: 12, color: '#92400E' }}>
+                            <strong>Dự đoán</strong> · {a.seat_id} vắng, khách có thể đã đổi chỗ sang {a.possible_new_seat}.
+                          </div>
+                        )}
                       </td>
                       <td className="align-right">
                         <div style={{ display: 'inline-flex', gap: 6 }}>

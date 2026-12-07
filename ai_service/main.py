@@ -1,10 +1,13 @@
 import json
+import logging
+from hashlib import sha256
+from uuid import UUID, NAMESPACE_URL, uuid4, uuid5
 import sys
 import os
 import re
 sys.path.append(os.path.dirname(__file__))
 
-from typing import List, Optional
+from typing import Annotated, List, Optional
 from fastapi import FastAPI, UploadFile, File, Form, Body, Request
 from fastapi.responses import JSONResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -17,7 +20,8 @@ from database import (
     get_seats,
     init_db,
     save_alerts,
-    refresh_showtime_alerts,
+    get_recorded_scan,
+    save_inference_log,
     get_active_alerts,
     get_grouped_active_alerts,
     resolve_room_alerts,
@@ -47,7 +51,7 @@ from database import (
     get_room_seats_full,
     manage_room_seats,
 )
-from security import create_token, verify_token
+from security import create_token, get_ticket_qr_public_key, verify_token
 from seat_mapper import load_seats_config, process_ai_detections, generate_alerts, suppress_bag_overlapping_heads
 from scan_snapshot import (
     save_scan_snapshot,
@@ -58,6 +62,8 @@ from scan_snapshot import (
 )
 from bag_verifier import HeadVsBagVerifier
 from ir_pipeline import preprocess_ir_frame, predict_heads_ir
+from phone_usage import find_suspected_phone_seats
+from room_image_check import match_camera_rooms
 from movies_repo import (
     ConflictError,
     init_movies_tables,
@@ -79,6 +85,7 @@ from scheduler import (
     AUTO_SCHEDULE_RULES_CATALOG,
     DEFAULT_CONFIG as DEFAULT_SCHEDULER_CONFIG,
     SchedulerConfig,
+    TZ_VN,
     auto_schedule_days,
 )
 
@@ -116,12 +123,14 @@ def _require_auth_error(request: Request, require_manager: bool = False) -> Opti
         return JSONResponse(
             status_code=401,
             content={"error": "Yêu cầu đăng nhập (thiếu hoặc hết hạn Bearer Token)."},
+            headers={"WWW-Authenticate": "Bearer"},
         )
     if require_manager and str(user.get("role", "")).strip() != "Quản lý":
         return JSONResponse(
             status_code=403,
             content={"error": "Chỉ tài khoản Quản lý mới có quyền thực hiện thao tác này."},
         )
+    request.state.cinesight_user = user
     return None
 
 
@@ -275,24 +284,49 @@ class SignTicketsPayload(BaseModel):
 
 
 @app.post("/api/v1/tickets/sign")
-def sign_tickets_endpoint(payload: SignTicketsPayload):
-    """Ký số HMAC-SHA256 và gắn hạng ghế (STANDARD / VIP) cho danh sách vé phát hành."""
+def sign_tickets_endpoint(payload: SignTicketsPayload, request: Request):
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
     from security import sign_ticket_qr
-    from seat_mapper import normalize_seat, get_seat_tier
+    from seat_mapper import normalize_seat
 
+    room_id = payload.room_id.strip().lower()
+    show_id = payload.show_id.strip()
+    if not showtime_exists(room_id, show_id):
+        return JSONResponse(status_code=404, content={"error": "Không tìm thấy suất chiếu hợp lệ của phòng."})
+    seats = {
+        seat["seat_id"]: seat for seat in get_room_seats_full(room_id)["seat_details"]
+        if seat["status"] != "disabled"
+    }
+    seen_tickets = set()
+    seen_seats = set()
     signed_list = []
+    if not payload.tickets or len(payload.tickets) > len(seats):
+        return JSONResponse(status_code=400, content={"error": "Số lượng vé phát hành không hợp lệ."})
     for item in payload.tickets:
         t_id = str(item.get("ticket") or "").strip()
-        s_id = normalize_seat(item.get("seat") or "")
-        tier = get_seat_tier(s_id, payload.room_id)
-        sig = sign_ticket_qr(payload.room_id, payload.show_id, t_id, s_id)
+        s_id = normalize_seat(str(item.get("seat") or ""))
+        if not t_id or "|" in t_id or len(t_id) > 128 or s_id not in seats:
+            return JSONResponse(status_code=400, content={"error": "Vé thiếu mã hoặc ghế không hoạt động trong phòng."})
+        if t_id in seen_tickets or s_id in seen_seats:
+            return JSONResponse(status_code=409, content={"error": "Danh sách phát hành có mã vé hoặc ghế bị trùng."})
+        seen_tickets.add(t_id)
+        seen_seats.add(s_id)
         signed_list.append({
             **item,
+            "v": 2,
             "ticket": t_id,
             "seat": s_id,
-            "tier": tier,
-            "sig": sig,
+            "room": room_id,
+            "show": show_id,
+            "tier": seats[s_id]["seat_tier"],
+            "sig": sign_ticket_qr(room_id, show_id, t_id, s_id),
         })
+    logging.getLogger("uvicorn.error").info(
+        "Employee %s issued %s tickets for %s %s",
+        request.state.cinesight_user["id"], len(signed_list), room_id, show_id,
+    )
     return {"status": "success", "tickets": signed_list}
 
 @app.post("/api/v1/analyze")
@@ -300,8 +334,10 @@ async def analyze_cinema_room(
     image: UploadFile = File(..., description="Ảnh chụp từ camera CCTV phòng chiếu"),
     room_id: str = Form(..., description="Mã phòng chiếu. VD: room1"),
     show_id: str = Form(..., description="Mã suất chiếu. VD: 2026-09-25T19:30"),
-    trigger_source: str = Form("MANUAL", description="Nguồn kích hoạt: MANUAL, AUTO_T_MINUS_5, AUTO_T_MINUS_3"),
+    trigger_source: str = Form("MANUAL", description="Nguồn kích hoạt: MANUAL, AUTO_T_MINUS_3, AUTO_T_PLUS_25"),
     request: Request = None,
+    detect_phone_usage: Annotated[bool, Form()] = False,
+    scan_id: Annotated[Optional[UUID], Form()] = None,
 ):
     auth_err = _analyze_auth_error(request)
     if auth_err:
@@ -313,6 +349,9 @@ async def analyze_cinema_room(
             status_code=503,
             content={"error": "Mô hình AI (YOLO) chưa sẵn sàng. Không thể phân tích ảnh lúc này."}
         )
+
+    room_id = room_id.removeprefix("seats_config_").strip().lower()
+    show_id = show_id.strip()
 
     # Điểm 4A: Từ chối phân tích nếu suất chiếu không tồn tại trong lịch chiếu
     if not showtime_exists(room_id, show_id):
@@ -338,12 +377,55 @@ async def analyze_cinema_room(
             content={"error": f"Kích thước ảnh vượt quá giới hạn cho phép ({MAX_IMAGE_BYTES // (1024 * 1024)}MB)."}
         )
 
+    clean_trigger_source = str(trigger_source or "MANUAL").strip().upper() or "MANUAL"
+    caller_user = _extract_bearer_user(request) or {}
+    actor = _CURRENT_SCAN_ACTOR.get() or caller_user
+    actor_id = actor.get("id")
+    actor_name = actor.get("name") or actor.get("username")
+    scan_key = str(scan_id or uuid4())
+    request_digest = _scan_request_digest(
+        clean_trigger_source, detect_phone_usage, actor_id, contents if request is not None else b"",
+    )
+    if scan_id is not None:
+        try:
+            prior = get_recorded_scan(room_id, show_id, scan_key, request_digest)
+        except ValueError as error:
+            return JSONResponse(status_code=409, content={"error": str(error)})
+        if prior is not None:
+            return prior
+
     nparr = np.frombuffer(contents, np.uint8)
     img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
     if img is None or img.size == 0:
         return JSONResponse(
             status_code=400,
             content={"error": "Dữ liệu tải lên không phải là định dạng ảnh hợp lệ (JPEG/PNG)."}
+        )
+
+    matched_rooms = await asyncio.to_thread(match_camera_rooms, img)
+    unverified_upload = not matched_rooms and request is not None and not _camera_key_ok(request)
+    if room_id not in matched_rooms and (matched_rooms or unverified_upload):
+        room = get_room_by_id(room_id) or {}
+        room_name = room.get("name") or room_id
+        if matched_rooms:
+            camera_names = [(get_room_by_id(r) or {}).get("name") or r for r in matched_rooms]
+            cameras = ", ".join(camera_names)
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "code": "ROOM_IMAGE_MISMATCH",
+                    "error": f"Ảnh không đúng phòng chiếu. Đang đối soát {room_name}, "
+                             f"nhưng góc camera trong ảnh khớp với {cameras}. "
+                             "Hãy kiểm tra và chọn ảnh đúng phòng.",
+                },
+            )
+        return JSONResponse(
+            status_code=422,
+            content={
+                "code": "ROOM_IMAGE_UNVERIFIED",
+                "error": f"Không xác minh được ảnh của {room_name}. "
+                         "Hãy chọn ảnh toàn cảnh từ camera của phòng và kiểm tra ảnh hiệu chuẩn.",
+            },
         )
 
     # Giữ bản sao khung hình camera gốc trước khi cân bằng sáng CLAHE (dùng cho ảnh "Lúc chưa quét")
@@ -364,7 +446,6 @@ async def analyze_cinema_room(
     scale_y = 1080.0 / h_img if h_img > 0 else 1.0
 
     import time
-    from database import save_inference_log
 
     t_start = time.perf_counter()
 
@@ -410,6 +491,7 @@ async def analyze_cinema_room(
                     already_preprocessed=True,
                     verifier=bag_verifier,
                     use_far_zoom=True,
+                    seats_config=seats_config,
                 )
             return clean_boxes
 
@@ -445,66 +527,8 @@ async def analyze_cinema_room(
         total_detected_people=valid_people_count,
         capacity_threshold=threshold
     )
-
-    clean_trigger_source = (
-        str(trigger_source).strip().upper()
-        if isinstance(trigger_source, str) and trigger_source.strip()
-        else "MANUAL"
-    )
-
-    caller_user = _extract_bearer_user(request) if request is not None else None
-    ctx_actor = _CURRENT_SCAN_ACTOR.get() if "_CURRENT_SCAN_ACTOR" in globals() else None
-    actor_id = (
-        ctx_actor.get("id")
-        if isinstance(ctx_actor, dict) and ctx_actor.get("id") is not None
-        else (caller_user.get("id") if caller_user else None)
-    )
-    actor_name = (
-        ctx_actor.get("name")
-        if isinstance(ctx_actor, dict) and ctx_actor.get("name")
-        else ((caller_user.get("name") or caller_user.get("username")) if caller_user else None)
-    )
-
-    refresh_info = refresh_showtime_alerts(
-        room_id,
-        show_id,
-        alert_result,
-        trigger_source=clean_trigger_source,
-        triggered_by_id=actor_id,
-        triggered_by_name=actor_name,
-    )
-
-    save_inference_log(
-        room_id=room_id,
-        show_id=show_id,
-        image_width=w_img,
-        image_height=h_img,
-        total_seats=len(seats_config),
-        booked_tickets_count=len(tap_A),
-        detected_heads_count=valid_people_count,
-        mapped_seats_count=len(tap_B),
-        illegal_count=len(alert_result["illegal_occupants"]),
-        missing_count=len(alert_result["missing_guests"]),
-        over_capacity=bool(alert_result.get("over_capacity")),
-        inference_time_ms=inference_time_ms,
-        yolo_time_ms=yolo_time_ms,
-        mapping_time_ms=mapping_time_ms,
-        trigger_source=clean_trigger_source,
-    )
-
-    try:
-        save_scan_snapshot(
-            room_id=room_id,
-            show_id=show_id,
-            raw_bgr=raw_frame_for_snapshot,
-            tap_A=tap_A,
-            tap_B=tap_B,
-            alert_result=alert_result,
-            seat_boxes_1920=seat_boxes_1920,
-            trigger_source=clean_trigger_source,
-        )
-    except Exception as snap_err:
-        print(f"[CẢNH BÁO] Không lưu được ảnh đối soát camera: {snap_err}")
+    if detect_phone_usage and not clean_trigger_source.startswith("AUTO_T_"):
+        alert_result["phone_usage_seats"] = find_suspected_phone_seats(raw_frame_for_snapshot, seat_boxes_1920)
 
     no_tickets_warning = len(tap_A) == 0
     verification_note = (
@@ -513,11 +537,12 @@ async def analyze_cinema_room(
         else ""
     )
 
-    return {
+    response = {
         "status": "success",
         "room_id": room_id,
         "show_id": show_id,
         "trigger_source": clean_trigger_source,
+        "scan_id": scan_key,
         "summary": {
             "total_seats": len(seats_config),
             "total_detected_people": valid_people_count,
@@ -530,7 +555,6 @@ async def analyze_cinema_room(
             "yolo_time_ms": yolo_time_ms,
             "mapping_time_ms": mapping_time_ms,
             "trigger_source": clean_trigger_source,
-            "auto_resolved_alerts": refresh_info.get("auto_resolved_count", 0),
             "image_quality": {
                 "brightness": brightness,
                 "sharpness": sharpness,
@@ -540,6 +564,33 @@ async def analyze_cinema_room(
         },
         "alerts": alert_result
     }
+    try:
+        response, recorded = save_inference_log(
+            room_id, show_id, w_img, h_img, response, scan_key, request_digest, actor_id, actor_name,
+        )
+    except ValueError as error:
+        return JSONResponse(status_code=409, content={"error": str(error)})
+    if recorded:
+        try:
+            save_scan_snapshot(
+                room_id=room_id,
+                show_id=show_id,
+                raw_bgr=raw_frame_for_snapshot,
+                tap_A=tap_A,
+                tap_B=tap_B,
+                alert_result=alert_result,
+                seat_boxes_1920=seat_boxes_1920,
+                trigger_source=clean_trigger_source,
+            )
+        except Exception as snap_err:
+            print(f"[CẢNH BÁO] Không lưu được ảnh đối soát camera: {snap_err}")
+    return response
+
+
+def _scan_request_digest(trigger_source, detect_phone_usage, actor_id, contents=b""):
+    digest = sha256(json.dumps([trigger_source, detect_phone_usage, actor_id]).encode("utf-8"))
+    digest.update(contents)
+    return digest.hexdigest()
 
 
 @app.get("/api/v1/inference_logs")
@@ -1250,17 +1301,40 @@ def about_endpoint():
 
 @app.delete("/api/v1/tickets")
 def delete_tickets_endpoint(request: Request, room_id: str = None, show_id: str = None):
-    auth_err = _require_auth_error(request, require_manager=False)
+    auth_err = _require_auth_error(request, require_manager=True)
     if auth_err:
         return auth_err
+    if not room_id or not show_id or not showtime_exists(room_id, show_id):
+        return JSONResponse(status_code=400, content={"error": "Hãy chọn phòng và suất chiếu hợp lệ để xóa vé."})
     from database import clear_tickets
     clear_tickets(room_id, show_id)
-    return {"status": "success", "message": "Đã xóa toàn bộ vé"}
+    logging.getLogger("uvicorn.error").info(
+        "Employee %s cleared ticket scan records for %s %s",
+        request.state.cinesight_user["id"], room_id, show_id,
+    )
+    return {"status": "success", "message": "Đã xóa vé của suất chiếu đã chọn."}
 
 @app.get("/api/v1/tickets")
-def fetch_tickets(room_id: str, show_id: str = None):
-    tickets = get_tickets_list(room_id, show_id)
+def fetch_tickets(request: Request, room_id: str, show_id: str = None):
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
+    tickets = [
+        {key: value for key, value in ticket.items() if key not in {"signature", "device_id"}}
+        for ticket in get_tickets_list(room_id, show_id)
+    ]
     return {"status": "success", "tickets": tickets}
+
+
+@app.get("/api/v1/tickets/seats")
+def fetch_scanned_seats(request: Request, room_id: str, show_id: str):
+    auth_err = _require_auth_error(request)
+    if auth_err:
+        return auth_err
+    if not showtime_exists(room_id, show_id):
+        return JSONResponse(status_code=404, content={"error": "Không tìm thấy suất chiếu hợp lệ của phòng."})
+    return {"status": "success", "seat_ids": sorted(get_seats(room_id, show_id.strip()))}
+
 
 class ResolveAlertPayload(BaseModel):
     resolution: Optional[str] = "violation_handled"
@@ -1320,12 +1394,11 @@ class EmployeePayload(BaseModel):
     is_active: Optional[int] = None
 
 @app.get("/api/v1/employees")
-def fetch_employees(request: Request = None):
-    authed_user = _extract_bearer_user(request)
-    if authed_user:
-        return {"status": "success", "employees": get_employees(viewer_id=authed_user["id"])}
-    # Không có token: không bao giờ lộ tài khoản Quản lý
-    return {"status": "success", "employees": [e for e in get_employees() if e.get("role") != "Quản lý"]}
+def fetch_employees(request: Request):
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
+    return {"status": "success", "employees": get_employees(viewer_id=request.state.cinesight_user["id"])}
 
 @app.post("/api/v1/employees")
 def create_employee(payload: EmployeePayload, request: Request):
@@ -1410,7 +1483,10 @@ def login_user(payload: LoginPayload):
                 },
             )
         token = create_token(user["id"])
-        return {"status": "success", "token": token, "user": user}
+        return {
+            "status": "success", "token": token, "user": user,
+            "ticket_qr_public_key": get_ticket_qr_public_key(),
+        }
     if is_inactive_account_with_valid_password(payload.username, payload.password):
         return JSONResponse(status_code=401, content={"error": "Tài khoản đã ngưng hoạt động"})
     return JSONResponse(status_code=401, content={"error": "Tài khoản hoặc mật khẩu không chính xác"})
@@ -1589,22 +1665,34 @@ def get_incident_photo_endpoint(filename: str):
 
 
 @app.delete("/api/v1/incidents/resolved/clear")
-def clear_resolved_incidents_endpoint():
+def clear_resolved_incidents_endpoint(request: Request):
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
     try:
         from database import clear_resolved_incidents
         count = clear_resolved_incidents()
+        logging.getLogger("uvicorn.error").info(
+            "Employee %s cleared %s resolved incidents", request.state.cinesight_user["id"], count,
+        )
         return {"status": "success", "message": f"Đã xóa toàn bộ {count} sự cố đã khắc phục.", "count": count}
     except Exception as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
 
 
 @app.delete("/api/v1/incidents/{incident_id}")
-def remove_incident_endpoint(incident_id: int):
+def remove_incident_endpoint(incident_id: int, request: Request):
+    auth_err = _require_auth_error(request, require_manager=True)
+    if auth_err:
+        return auth_err
     try:
         from database import delete_incident
         success = delete_incident(incident_id)
         if not success:
             return JSONResponse(status_code=404, content={"error": f"Không tìm thấy sự cố {incident_id}"})
+        logging.getLogger("uvicorn.error").info(
+            "Employee %s deleted incident %s", request.state.cinesight_user["id"], incident_id,
+        )
         return {"status": "success", "message": f"Đã xóa sự cố {incident_id} thành công."}
     except Exception as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
@@ -1612,7 +1700,7 @@ def remove_incident_endpoint(incident_id: int):
 
 
 # ---------------------------------------------------------------------------
-# Vấn đề 12: Bộ lập lịch 3 chế độ (Rule-based T-5 & T-3 + Time-Warp Simulation)
+# Bộ lập lịch quét AI T-3 và T+25, kèm chế độ mô phỏng
 # + Virtual CCTV Video Feed (Phương án A — Xử lý hoàn toàn trên Server, bảo mật 100%)
 # ---------------------------------------------------------------------------
 import asyncio
@@ -1623,10 +1711,13 @@ import threading
 import time
 from io import BytesIO
 
+SCHEDULED_SCAN_MILESTONES = {-3: "AUTO_T_MINUS_3", 25: "AUTO_T_PLUS_25"}
+SCHEDULED_SCAN_TOLERANCE = datetime.timedelta(seconds=30)
+
 SCHEDULER_STATE = {
     "enabled": True,
     "interval_seconds": 30,
-    "milestones_minutes": [-5, -3],
+    "milestones_minutes": list(SCHEDULED_SCAN_MILESTONES),
     "last_check_at": None,
     "last_simulated_clock": None,
     "last_triggered": None,
@@ -1836,13 +1927,10 @@ def _resolve_room_camera_source(room_id: str) -> dict:
         if seq:
             return {"kind": "frame_sequence", "frames": seq, "step_sec": 3.5}
 
-    # 6. Ảnh tĩnh dự phòng
-    for fallback in (
-        os.path.join(base_dir, "calibration_images", f"{clean_room}.jpg"),
-        os.path.join(base_dir, "calibration_images", "room1.jpg"),
-    ):
-        if os.path.isfile(fallback):
-            return {"kind": "static_image", "source": fallback}
+    # 6. Ảnh tĩnh dự phòng của đúng phòng
+    fallback = os.path.join(base_dir, "calibration_images", f"{clean_room}.jpg")
+    if os.path.isfile(fallback):
+        return {"kind": "static_image", "source": fallback}
 
     return {"kind": "none", "source": None}
 
@@ -1979,21 +2067,23 @@ def _get_user_scan_cooldown_remaining(user_id: Optional[int]) -> int:
         return max(0, math.ceil(rem)) if rem > 0 else 0
 
 
-def _has_milestone_already_run(room_id: str, show_id: str, trigger_source: str) -> bool:
+def _has_milestone_already_run(room_id: str, show_id: str, scan_id: UUID) -> bool:
     from database import _connect, _normalize_room_id
     clean_room = _normalize_room_id(room_id)
     conn = _connect()
     try:
         row = conn.execute(
-            "SELECT 1 FROM ai_inference_logs WHERE room_id=? AND show_id=? AND trigger_source=? LIMIT 1",
-            (clean_room, str(show_id).strip(), trigger_source),
+            "SELECT 1 FROM ai_inference_logs WHERE room_id=? AND show_id=? AND scan_id=? LIMIT 1",
+            (clean_room, str(show_id).strip(), str(scan_id)),
         ).fetchone()
         return bool(row)
     finally:
         conn.close()
 
 
-async def _run_auto_snapshot_for_showtime(room_id: str, show_id: str, trigger_source: str, simulated_clock_iso: str = None) -> dict:
+async def _run_auto_snapshot_for_showtime(
+    room_id: str, show_id: str, trigger_source: str, simulated_clock_iso: str = None, scan_id: UUID = None,
+) -> dict:
     img_bytes, cam_meta = await asyncio.to_thread(_capture_room_frame, room_id)
     if not img_bytes:
         return {"status": "error", "error": cam_meta.get("error") or f"Không thể trích xuất khung hình camera cho phòng {room_id}."}
@@ -2007,9 +2097,10 @@ async def _run_auto_snapshot_for_showtime(room_id: str, show_id: str, trigger_so
         show_id=show_id,
         trigger_source=trigger_source,
         request=None,
+        scan_id=scan_id,
     )
     if isinstance(res, JSONResponse):
-        return json.loads(res.body.decode("utf-8"))
+        return {"status": "error", "http_status": res.status_code, **json.loads(res.body.decode("utf-8"))}
     res["camera_capture"] = cam_meta
     res["scheduler_simulation"] = {
         "trigger_source": trigger_source,
@@ -2029,50 +2120,57 @@ async def _run_auto_snapshot_for_showtime(room_id: str, show_id: str, trigger_so
 
 
 async def check_and_run_scheduled_scans(now_dt: Optional[datetime.datetime] = None) -> list:
-    """Chế độ 1: Kiểm tra mọi suất chiếu đang cách giờ hiện tại 5 phút (T-5) hoặc 3 phút (T-3)."""
+    """Quét theo giờ bắt đầu của từng suất, kể cả khi mốc quét qua ngày."""
     from database import _connect
-    tz_vn = datetime.timezone(datetime.timedelta(hours=7))
-    ref_now = now_dt or datetime.datetime.now(tz_vn)
+    ref_now = now_dt or datetime.datetime.now(TZ_VN)
     if ref_now.tzinfo is None:
-        ref_now = ref_now.replace(tzinfo=tz_vn)
+        ref_now = ref_now.replace(tzinfo=TZ_VN)
+    else:
+        ref_now = ref_now.astimezone(TZ_VN)
     SCHEDULER_STATE["last_check_at"] = ref_now.isoformat(timespec="seconds")
 
-    date_prefix = ref_now.strftime("%Y-%m-%d")
+    earliest_start = ref_now - datetime.timedelta(minutes=max(SCHEDULED_SCAN_MILESTONES)) - SCHEDULED_SCAN_TOLERANCE
+    latest_start = ref_now - datetime.timedelta(minutes=min(SCHEDULED_SCAN_MILESTONES)) + SCHEDULED_SCAN_TOLERANCE
+    next_date = latest_start.date() + datetime.timedelta(days=1)
     conn = _connect()
-    conn.row_factory = lambda cur, row: {col[0]: row[idx] for idx, col in enumerate(cur.description)}
     try:
         shows = conn.execute(
-            "SELECT room_id, show_id, start_at FROM showtimes WHERE status='scheduled' AND show_id LIKE ?",
-            (f"{date_prefix}%",),
+            """
+            SELECT room_id, show_id, start_at, end_at FROM showtimes
+            WHERE status='scheduled' AND show_id >= ? AND show_id < ?
+            """,
+            (earliest_start.date().isoformat(), next_date.isoformat()),
         ).fetchall()
     finally:
         conn.close()
 
     triggered_results = []
-    for sh in shows:
-        room_id = sh["room_id"]
-        show_id = sh["show_id"]
+    for room_id, show_id, start_at, end_at in shows:
         try:
-            if sh.get("start_at"):
-                start_dt = datetime.datetime.fromisoformat(str(sh["start_at"]))
-            else:
-                start_dt = datetime.datetime.fromisoformat(str(show_id)).replace(tzinfo=tz_vn)
+            start_dt = datetime.datetime.fromisoformat(start_at or show_id)
+            end_dt = datetime.datetime.fromisoformat(end_at)
             if start_dt.tzinfo is None:
-                start_dt = start_dt.replace(tzinfo=tz_vn)
-        except Exception:
+                start_dt = start_dt.replace(tzinfo=TZ_VN)
+            if end_dt.tzinfo is None:
+                end_dt = end_dt.replace(tzinfo=TZ_VN)
+        except (TypeError, ValueError):
             continue
 
-        minutes_until_start = (start_dt - ref_now).total_seconds() / 60.0
-        for milestone_min, source_label in ((5.0, "AUTO_T_MINUS_5"), (3.0, "AUTO_T_MINUS_3")):
-            if (milestone_min - 0.5) <= minutes_until_start <= (milestone_min + 0.5):
-                if not _has_milestone_already_run(room_id, show_id, source_label):
-                    out = await _run_auto_snapshot_for_showtime(
-                        room_id=room_id,
-                        show_id=show_id,
-                        trigger_source=source_label,
-                        simulated_clock_iso=ref_now.isoformat(timespec="seconds"),
-                    )
-                    triggered_results.append(out)
+        for offset, source_label in SCHEDULED_SCAN_MILESTONES.items():
+            scan_at = start_dt + datetime.timedelta(minutes=offset)
+            if max(scan_at, ref_now) >= end_dt or abs(ref_now - scan_at) > SCHEDULED_SCAN_TOLERANCE:
+                continue
+            scan_id = uuid5(NAMESPACE_URL, f"cinesight:{room_id}:{show_id}:{source_label}")
+            if _has_milestone_already_run(room_id, show_id, scan_id):
+                continue
+            out = await _run_auto_snapshot_for_showtime(
+                room_id=room_id,
+                show_id=show_id,
+                trigger_source=source_label,
+                simulated_clock_iso=ref_now.isoformat(timespec="seconds"),
+                scan_id=scan_id,
+            )
+            triggered_results.append(out)
     return triggered_results
 
 
@@ -2105,21 +2203,21 @@ async def _start_camera_scheduler():
     asyncio.create_task(_scheduler_daemon_loop())
 
 
-class PreShowTriggerPayload(BaseModel):
+class ScheduledScanPayload(BaseModel):
     room_id: str
     show_id: str
     offset_minutes: int = -3
 
 
 @app.post("/api/v1/scheduler/trigger_pre_show")
-async def trigger_pre_show_endpoint(payload: PreShowTriggerPayload, request: Request = None):
-    """Chế độ 2 (Time-Warp Simulation):
-    Đặt đồng hồ mô phỏng về đúng mốc T-5 hoặc T-3 phút trước giờ bắt đầu của suất chiếu đang chọn
-    và tự động kích hoạt chụp & phân tích AI cho phòng chiếu đó.
-    """
+async def trigger_scheduled_scan_endpoint(payload: ScheduledScanPayload, request: Request = None):
+    """Mô phỏng mốc quét T-3 hoặc T+25 cho suất chiếu được chọn."""
     auth_err = _analyze_auth_error(request)
     if auth_err:
         return auth_err
+    trigger_source = SCHEDULED_SCAN_MILESTONES.get(payload.offset_minutes)
+    if trigger_source is None:
+        return JSONResponse(status_code=400, content={"error": "Chỉ hỗ trợ mốc quét T−3 và T+25 phút."})
 
     if model is None:
         return JSONResponse(status_code=503, content={"error": "Mô hình AI (YOLO) chưa sẵn sàng."})
@@ -2132,19 +2230,14 @@ async def trigger_pre_show_endpoint(payload: PreShowTriggerPayload, request: Req
             content={"error": f"Suất chiếu '{clean_show}' tại phòng '{clean_room}' không tồn tại trong lịch chiếu."},
         )
 
-    offset = int(payload.offset_minutes or -3)
-    abs_min = 5 if abs(offset) == 5 else 3
-    trigger_source = f"AUTO_T_MINUS_{abs_min}"
-
-    tz_vn = datetime.timezone(datetime.timedelta(hours=7))
     try:
         show_start_dt = datetime.datetime.fromisoformat(clean_show)
         if show_start_dt.tzinfo is None:
-            show_start_dt = show_start_dt.replace(tzinfo=tz_vn)
-        sim_dt = show_start_dt - datetime.timedelta(minutes=abs_min)
+            show_start_dt = show_start_dt.replace(tzinfo=TZ_VN)
+        sim_dt = show_start_dt.astimezone(TZ_VN) + datetime.timedelta(minutes=payload.offset_minutes)
         sim_iso = sim_dt.isoformat(timespec="seconds")
-    except Exception:
-        sim_iso = datetime.datetime.now(tz_vn).isoformat(timespec="seconds")
+    except ValueError:
+        return JSONResponse(status_code=400, content={"error": "Mã suất chiếu không có giờ bắt đầu hợp lệ."})
 
     SCHEDULER_STATE["last_simulated_clock"] = sim_iso
     result = await _run_auto_snapshot_for_showtime(
@@ -2154,12 +2247,14 @@ async def trigger_pre_show_endpoint(payload: PreShowTriggerPayload, request: Req
         simulated_clock_iso=sim_iso,
     )
     if result.get("status") == "error":
-        return JSONResponse(status_code=404, content=result)
+        return JSONResponse(status_code=result.pop("http_status", 404), content=result)
     return result
 
 
 class RoomScanNowPayload(BaseModel):
     show_id: str
+    detect_phone_usage: bool = False
+    scan_id: Optional[UUID] = None
 
 
 @app.get("/api/v1/rooms/{room_id}/scan_status")
@@ -2227,6 +2322,14 @@ async def trigger_room_scan_now_endpoint(room_id: str, payload: RoomScanNowPaylo
 
     user_id = int(user["id"]) if user.get("id") is not None else None
     user_display = user.get("name") or user.get("username")
+    if payload.scan_id is not None:
+        digest = _scan_request_digest("STAFF_MOBILE_MANUAL", payload.detect_phone_usage, user_id)
+        try:
+            prior = get_recorded_scan(clean_room, clean_show, str(payload.scan_id), digest)
+        except ValueError as error:
+            return JSONResponse(status_code=409, content={"error": str(error)})
+        if prior is not None:
+            return prior
 
     # Kiểm tra & đặt chỗ cooldown 2 lớp nguyên tử (thread-safe): 10s theo phòng & 5s toàn cục theo nhân viên
     now_mono = time.monotonic()
@@ -2297,6 +2400,8 @@ async def trigger_room_scan_now_endpoint(room_id: str, payload: RoomScanNowPaylo
                 show_id=clean_show,
                 trigger_source="STAFF_MOBILE_MANUAL",
                 request=None,
+                detect_phone_usage=payload.detect_phone_usage,
+                scan_id=payload.scan_id,
             )
         finally:
             _CURRENT_SCAN_ACTOR.reset(actor_token)

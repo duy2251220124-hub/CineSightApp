@@ -647,7 +647,8 @@ class _CSHandoverScreenState extends State<CSHandoverScreen> {
                           ],
                         ),
                       ),
-                      if (resolved.isNotEmpty)
+                      if (resolved.isNotEmpty &&
+                          ApiClient.currentUser?['role'] == 'Quản lý')
                         TextButton.icon(
                           style: TextButton.styleFrom(
                             foregroundColor: CSAppColors.danger,
@@ -679,9 +680,15 @@ class _CSHandoverScreenState extends State<CSHandoverScreen> {
                                 ],
                               ),
                             );
-                            if (confirmed == true) {
-                              await ApiClient.clearResolvedIncidents();
+                            if (confirmed != true || !context.mounted) return;
+                            final cleared = await ApiClient.clearResolvedIncidents();
+                            if (!context.mounted) return;
+                            if (cleared) {
                               _loadIncidents();
+                            } else {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(content: Text('Không thể xóa sự cố đã xử lý.')),
+                              );
                             }
                           },
                           icon: const Icon(Icons.delete_sweep_outlined, size: 16),
@@ -986,7 +993,8 @@ class CSIncidentCard extends StatelessWidget {
                 ),
                 const SizedBox(width: 4),
               ],
-              TextButton.icon(
+              if (ApiClient.currentUser?['role'] == 'Quản lý')
+                TextButton.icon(
                 style: TextButton.styleFrom(
                   foregroundColor: isResolved ? CSAppColors.danger : CSAppColors.muted,
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -1017,7 +1025,7 @@ class CSIncidentCard extends StatelessWidget {
                       ],
                     ),
                   );
-                  if (confirmed == true) {
+                  if (confirmed == true && context.mounted) {
                     final res = await ApiClient.deleteIncident(incident['id']);
                     if (res['success'] == true) {
                       onResolved();

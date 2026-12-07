@@ -328,7 +328,7 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                     ),
                   ),
                   subtitle: Text(
-                    'Cập nhật ghế vào Tập A để Mốc 2 & Mốc 3 không báo động giả lại',
+                    'Ghi nhận vé hợp lệ để đối chiếu ở lượt quét tiếp theo',
                     style: TextStyle(fontSize: 11.5, color: CSAppColors.muted),
                   ),
                   onTap: () => Navigator.pop(ctx, 'ticket_verified'),
@@ -600,6 +600,12 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                               final isManual = _isManualAlert(first);
                               final byName = first['triggered_by_name']?.toString() ?? '';
                               final trigSrc = (first['trigger_source']?.toString() ?? '').trim().toUpperCase();
+                              final automaticScanLabel = switch (trigSrc) {
+                                'AUTO_T_MINUS_5' => 'Hệ thống tự động (T−5)',
+                                'AUTO_T_MINUS_3' => 'Hệ thống tự động (T−3)',
+                                'AUTO_T_PLUS_25' => 'Hệ thống tự động (T+25)',
+                                _ => 'Hệ thống tự động',
+                              };
                               final scanTimeStr = _formatShortTime(first['timestamp']?.toString());
 
                               // 3 chỉ số nghiệp vụ (tách cờ tổng hợp over_capacity khỏi số ghế vi phạm)
@@ -742,11 +748,7 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                                                                     ? (byName.isNotEmpty
                                                                         ? 'Quét thủ công • $byName'
                                                                         : 'Quét thủ công nhân viên')
-                                                                    : trigSrc == 'AUTO_T_MINUS_5'
-                                                                        ? 'Hệ thống tự động (T−5)'
-                                                                        : trigSrc == 'AUTO_T_MINUS_3'
-                                                                            ? 'Hệ thống tự động (T−3)'
-                                                                            : 'Hệ thống tự động',
+                                                                    : automaticScanLabel,
                                                             maxLines: 1,
                                                             overflow: TextOverflow.ellipsis,
                                                             style: TextStyle(
@@ -827,6 +829,7 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                                             final sName = w['seat_id']?.toString() ?? '';
                                             if (sName.isEmpty) continue;
                                             final atype = w['alert_type']?.toString() ?? '';
+                                            if (atype == 'suspected_phone_usage') continue;
                                             final isIll = atype == 'illegal_occupant' ||
                                                 atype == 'duplicate_scan' ||
                                                 atype == 'forged_ticket';
@@ -997,28 +1000,6 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                                           );
                                         },
                                       ),
-
-                                      if ((first['vip_seat_hopping'] as List?)?.isNotEmpty ?? false)
-                                        Padding(
-                                          padding: const EdgeInsets.fromLTRB(14, 4, 14, 2),
-                                          child: Container(
-                                            width: double.infinity,
-                                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                                            decoration: BoxDecoration(
-                                              color: const Color(0xFFF59E0B).withValues(alpha: 0.14),
-                                              borderRadius: BorderRadius.circular(8),
-                                              border: Border.all(color: const Color(0xFFF59E0B).withValues(alpha: 0.6)),
-                                            ),
-                                            child: Text(
-                                              '🔄 VIP Seat Hopping: ${(first['vip_seat_hopping'] as List).map((p) => p['message'] ?? 'Từ ${p['from_seat']} -> ${p['to_seat']}').join(' • ')}',
-                                              style: const TextStyle(
-                                                color: Color(0xFFD97706),
-                                                fontSize: 11,
-                                                fontWeight: FontWeight.w700,
-                                              ),
-                                            ),
-                                          ),
-                                        ),
 
                                       const SizedBox(height: 10),
 
@@ -1191,21 +1172,21 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                                               ...seatAlerts.map((warning) {
                                                 final atype = warning['alert_type']?.toString() ?? '';
                                                 final color = _color(atype);
-                                                final isHopping = warning['suspected_type'] == 'vip_seat_hopping';
                                                 final isDup = atype == 'duplicate_scan';
                                                 final isForged = atype == 'forged_ticket';
+                                                final isMissing = atype == 'missing_guest';
+                                                final isPhoneUsage = atype == 'suspected_phone_usage';
                                                 final isIll = atype == 'illegal_occupant' || isDup || isForged;
                                                 final seat = warning['seat_id'] ?? 'N/A';
                                                 final tier = warning['seat_tier']?.toString() ?? '';
-                                                final title = isHopping
-                                                    ? '🔄 Nghi vấn tự ý chuyển từ ghế Thường ${warning["hopping_from"]} lên VIP $seat'
-                                                    : isDup
-                                                        ? '⚠️ Gian lận quét trùng vé đa thiết bị'
-                                                        : isForged
-                                                            ? '🚨 Phát hiện vé giả mạo chữ ký số'
-                                                            : isIll
-                                                                ? 'Khách ngồi sai ghế / Không có vé'
-                                                                : 'Ghế trống bất thường (Đã có vé)';
+                                                final suggestedSeat = warning['possible_new_seat']?.toString();
+                                                final title = switch (atype) {
+                                                  'duplicate_scan' => '⚠️ Gian lận quét trùng vé đa thiết bị',
+                                                  'forged_ticket' => '🚨 Phát hiện vé giả mạo chữ ký số',
+                                                  'illegal_occupant' => 'Khách ngồi sai ghế / Không có vé',
+                                                  'suspected_phone_usage' => 'Nghi dùng điện thoại',
+                                                  _ => 'Ghế đã soát vé nhưng vắng người ngồi',
+                                                };
 
                                                 return Padding(
                                                   padding: const EdgeInsets.only(top: 8),
@@ -1233,7 +1214,7 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                                                       ),
                                                       child: Row(
                                                         children: [
-                                                          Icon(isIll ? Icons.person_off : Icons.event_seat, color: color, size: 20),
+                                                          Icon(isPhoneUsage ? Icons.smartphone : (isIll ? Icons.person_off : Icons.event_seat), color: color, size: 20),
                                                           const SizedBox(width: 8),
                                                           Expanded(
                                                             child: Column(
@@ -1244,6 +1225,13 @@ class CSWarningScreenState extends State<CSWarningScreen> {
                                                                   'Vị trí ghế: $seat${tier == "VIP" ? " (Hạng VIP)" : (tier == "COUPLE" ? " (Ghế đôi)" : " (Hạng Thường)")}',
                                                                   style: TextStyle(fontSize: 11, color: CSAppColors.muted),
                                                                 ),
+                                                                if (isMissing && suggestedSeat != null && suggestedSeat.isNotEmpty) ...[
+                                                                  const SizedBox(height: 4),
+                                                                  Text(
+                                                                    'Dự đoán · $seat vắng, khách có thể đã đổi chỗ sang $suggestedSeat.',
+                                                                    style: TextStyle(color: CSAppColors.muted, fontSize: 12),
+                                                                  ),
+                                                                ],
                                                               ],
                                                             ),
                                                           ),

@@ -44,6 +44,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
 
   String? lastScannedCode;
   bool isProcessing = false;
+  bool _isSyncingTickets = false;
 
   @override
   void initState() {
@@ -946,14 +947,25 @@ class _ScannerScreenState extends State<ScannerScreen> {
               ? data['tier'].toString().toUpperCase()
               : ApiClient.getSeatTier(seat);
 
-          // 1. Xác thực chữ ký số HMAC-SHA256 trên mã QR (Chống vé giả mạo cả khi Offline 100% - UC03/UC04)
-          final bool isSigValid = ApiClient.verifyTicketQrSignature(
+          if (!ApiClient.canVerifyTicketQr) {
+            _showResultBottomSheet(
+              ticketId,
+              seat: seat,
+              type: CSScanResultType.invalid,
+              title: 'CHƯA CÓ KHÓA KIỂM TRA VÉ',
+              time: formatScanTime(DateTime.now()),
+              customer: 'Kết nối mạng và đăng nhập lại để nhận khóa kiểm tra.',
+            );
+            return;
+          }
+          final isSigValid = await ApiClient.verifyTicketQrSignature(
             room: ticketRoom,
             show: ticketShow,
             ticket: ticketId,
             seat: seat,
             signature: sig,
           );
+          if (!mounted) return;
           if (!isSigValid) {
             _showResultBottomSheet(
               ticketId,
@@ -961,7 +973,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
               type: CSScanResultType.invalid,
               title: 'VÉ GIẢ MẠO (SAI CHỮ KÝ SỐ)',
               time: formatScanTime(DateTime.now()),
-              customer: 'Mã QR thiếu hoặc sai chữ ký bảo mật HMAC-SHA256',
+              customer: 'Mã QR thiếu chữ ký Ed25519 hợp lệ. Cần kiểm tra với quầy vé.',
             );
             return;
           }
@@ -1045,6 +1057,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
             customer: customer,
           );
         } catch (e) {
+          if (!mounted) return;
           _showResultBottomSheet(
             'LỖI ĐỊNH DẠNG',
             type: CSScanResultType.invalid,
@@ -1104,8 +1117,53 @@ class _ScannerScreenState extends State<ScannerScreen> {
     _controller.toggleTorch();
   }
 
+  Future<void> _syncPendingTickets() async {
+    if (_isSyncingTickets || isProcessing) return;
+
+    final pending = HiveService.getPendingTicketsCount();
+    if (pending == 0) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Không có vé chờ đồng bộ.')));
+      return;
+    }
+
+    setState(() => _isSyncingTickets = true);
+    try {
+      await ApiClient.syncTicketsToServer(_activeRoomId, _activeShowId);
+      if (!mounted) return;
+
+      final remaining = HiveService.getPendingTicketsCount();
+      final String message;
+      final Color color;
+      if (remaining == 0) {
+        message = 'Đã đồng bộ vé lên máy chủ.';
+        color = CSAppColors.success;
+      } else if (remaining < pending) {
+        message = 'Còn $remaining vé chờ đồng bộ. Bạn có thể thử lại.';
+        color = CSAppColors.primary;
+      } else {
+        message = ApiClient.lastTicketSyncError ??
+            'Chưa thể đồng bộ vé. Kiểm tra kết nối rồi thử lại.';
+        color = CSAppColors.danger;
+      }
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message), backgroundColor: color));
+    } finally {
+      if (mounted) setState(() => _isSyncingTickets = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final actionStyle = OutlinedButton.styleFrom(
+      backgroundColor: CSAppColors.surface,
+      side: BorderSide(color: CSAppColors.border),
+      minimumSize: const Size(0, 48),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+    );
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
@@ -1267,33 +1325,57 @@ class _ScannerScreenState extends State<ScannerScreen> {
                     ),
                   ),
                   const SizedBox(height: 12),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      onPressed: () async {
-                        await Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                            builder: (_) => CSScanHistoryScreen(
-                              roomId: _activeRoomId,
-                              showId: _isAutoMode ? '' : _activeShowId,
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () async {
+                            await Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => CSScanHistoryScreen(
+                                  roomId: _activeRoomId,
+                                  showId: _isAutoMode ? '' : _activeShowId,
+                                ),
+                              ),
+                            );
+                            if (mounted) setState(() {});
+                          },
+                          icon: const Icon(Icons.history, size: 18),
+                          label: const Text('Lịch sử vé'),
+                          style: actionStyle.copyWith(
+                            foregroundColor: WidgetStatePropertyAll(
+                              CSAppColors.textPrimary,
                             ),
                           ),
-                        );
-                        if (mounted) setState(() {});
-                      },
-                      icon: const Icon(Icons.history, size: 18),
-                      label: const Text('Lịch sử quét vé'),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: CSAppColors.textPrimary,
-                        backgroundColor: CSAppColors.surface,
-                        side: BorderSide(color: CSAppColors.border),
-                        padding: const EdgeInsets.symmetric(vertical: 12),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
                         ),
                       ),
-                    ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: _isSyncingTickets || isProcessing
+                              ? null
+                              : _syncPendingTickets,
+                          icon: _isSyncingTickets
+                              ? const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.sync, size: 18),
+                          label: Text(
+                            _isSyncingTickets ? 'Đang đồng bộ' : 'Đồng bộ',
+                          ),
+                          style: actionStyle.copyWith(
+                            foregroundColor: WidgetStatePropertyAll(
+                              CSAppColors.primary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),

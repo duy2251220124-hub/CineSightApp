@@ -1399,7 +1399,7 @@
 
       <div class="tickets-grid" id="ticketsContainer">
         <div class="showtime-empty" style="grid-column:1/-1;">
-          Chọn ghế trực tiếp trên sơ đồ Camera Hồng Ngoại ở trên rồi bấm <strong>TẠO MÃ VÉ QR NGAY</strong> để sinh thẻ vé ký số HMAC-SHA256.
+          Chọn ghế trực tiếp trên sơ đồ Camera Hồng Ngoại ở trên rồi bấm <strong>TẠO MÃ VÉ QR NGAY</strong> để sinh thẻ vé ký số Ed25519.
         </div>
       </div>
     </div>
@@ -2597,9 +2597,8 @@
     }
 
     // =========================================================================
-    // HMAC-SHA256 DIGITAL SIGNATURE (GIỮ NGUYÊN CHUẨN SERVER & MOBILE APP)
+    // Chuẩn hóa mã ghế trước khi gửi yêu cầu ký vé.
     // =========================================================================
-    const QR_HMAC_SECRET = "CINESIGHT_QR_HMAC_2026_SECRET_KEY";
     const VIP_ROWS = new Set(["F", "G", "H", "I", "J"]);
 
     function normalizeSeatCode(seat) {
@@ -2611,12 +2610,6 @@
       return clean.toUpperCase();
     }
 
-    function normalizeRoomId(room) {
-      const r = String(room || "").trim().toLowerCase().replace("seats_config_", "");
-      if (/^\d+$/.test(r)) return "room" + r;
-      return r;
-    }
-
     function getSeatTier(seat) {
       const clean = normalizeSeatCode(seat);
       if (!clean) return "STANDARD";
@@ -2625,115 +2618,67 @@
       return VIP_ROWS.has(clean[0]) ? "VIP" : "STANDARD";
     }
 
-    function sha256Bytes(asciiBytes) {
-      const K = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-      ];
-      const H = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
-      ];
-      const l = asciiBytes.length;
-      const bitLen = l * 8;
-      const paddedLen = ((l + 9 + 63) >> 6) << 6;
-      const buf = new Uint8Array(paddedLen);
-      buf.set(asciiBytes);
-      buf[l] = 0x80;
-      const dv = new DataView(buf.buffer);
-      dv.setUint32(paddedLen - 4, bitLen >>> 0, false);
-      dv.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
-
-      const W = new Uint32Array(64);
-      const rotr = (x, n) => (x >>> n) | (x << (32 - n));
-
-      for (let offset = 0; offset < paddedLen; offset += 64) {
-        for (let i = 0; i < 16; i++) {
-          W[i] = dv.getUint32(offset + i * 4, false);
-        }
-        for (let i = 16; i < 64; i++) {
-          const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ (W[i - 15] >>> 3);
-          const s1 = rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ (W[i - 2] >>> 10);
-          W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0;
-        }
-        let [a, b, c, d, e, f, g, h] = H;
-        for (let i = 0; i < 64; i++) {
-          const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-          const ch = (e & f) ^ (~e & g);
-          const temp1 = (h + S1 + ch + K[i] + W[i]) >>> 0;
-          const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-          const maj = (a & b) ^ (a & c) ^ (b & c);
-          const temp2 = (S0 + maj) >>> 0;
-          h = g; g = f; f = e;
-          e = (d + temp1) >>> 0;
-          d = c; c = b; b = a;
-          a = (temp1 + temp2) >>> 0;
-        }
-        H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0;
-        H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
-        H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0;
-        H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
-      }
-      const out = new Uint8Array(32);
-      const outDv = new DataView(out.buffer);
-      for (let i = 0; i < 8; i++) outDv.setUint32(i * 4, H[i], false);
-      return out;
-    }
-
-    function hmacSha256Hex(keyStr, messageStr) {
-      const enc = new TextEncoder();
-      let keyBytes = enc.encode(keyStr);
-      const msgBytes = enc.encode(messageStr);
-      if (keyBytes.length > 64) keyBytes = sha256Bytes(keyBytes);
-      const oKeyPad = new Uint8Array(64);
-      const iKeyPad = new Uint8Array(64);
-      for (let i = 0; i < 64; i++) {
-        const k = i < keyBytes.length ? keyBytes[i] : 0;
-        oKeyPad[i] = k ^ 0x5c;
-        iKeyPad[i] = k ^ 0x36;
-      }
-      const innerInput = new Uint8Array(64 + msgBytes.length);
-      innerInput.set(iKeyPad, 0);
-      innerInput.set(msgBytes, 64);
-      const innerHash = sha256Bytes(innerInput);
-
-      const outerInput = new Uint8Array(64 + 32);
-      outerInput.set(oKeyPad, 0);
-      outerInput.set(innerHash, 64);
-      const digest = sha256Bytes(outerInput);
-      return Array.from(digest).map(b => b.toString(16).padStart(2, '0')).join('');
-    }
-
-    function signTicketQR(room, show, ticket, seat) {
-      const cleanRoom = normalizeRoomId(room);
-      const cleanShow = String(show || "").trim();
-      const cleanTicket = String(ticket || "").trim();
-      const cleanSeat = normalizeSeatCode(seat);
-      const canonical = `${cleanRoom}|${cleanShow}|${cleanTicket}|${cleanSeat}`;
-      return hmacSha256Hex(QR_HMAC_SECRET, canonical).slice(0, 16);
-    }
-
     // =========================================================================
     // STEP 3: GENERATE QR CODES & SYNC TO SERVER
     // =========================================================================
-    function generateQRCodes() {
+    function getTicketIssuerToken() {
+      return window.location.origin === API_BASE
+        ? localStorage.getItem('cinesight_auth_token')
+        : null;
+    }
+
+    function validateSignedTickets(tickets, requested, room, showId) {
+      const seatsByTicket = new Map(requested.map(item => [item.ticket, item.seat]));
+      if (!Array.isArray(tickets) || tickets.length !== seatsByTicket.size) {
+        throw new Error('Máy chủ chưa ký đủ số vé đã chọn. Vui lòng tạo lại.');
+      }
+      for (const ticket of tickets) {
+        if (ticket?.v !== 2 || typeof ticket.sig !== 'string' || !/^ed25519\.[A-Za-z0-9_-]{86}$/.test(ticket.sig)) {
+          throw new Error('Máy chủ này chưa trả chữ ký QR Ed25519. Hãy mở Tạo vé từ Web Admin cùng máy chủ mà app soát vé đang dùng.');
+        }
+        if (ticket.room !== room || ticket.show !== showId || !seatsByTicket.has(ticket.ticket) || seatsByTicket.get(ticket.ticket) !== ticket.seat) {
+          throw new Error('Vé trả về không khớp với phòng, suất hoặc ghế đã chọn. Vui lòng tạo lại.');
+        }
+        seatsByTicket.delete(ticket.ticket);
+      }
+      return tickets;
+    }
+
+    function ticketQrPayload(item) {
+      return {
+        v: item.v,
+        ticket: item.ticket,
+        room: item.room,
+        seat: item.seat,
+        tier: item.tier,
+        show: item.show,
+        sig: item.sig,
+        customer: item.customer,
+        movie: item.movie
+      };
+    }
+
+    async function generateQRCodes() {
+      const button = document.getElementById('btnGenerateQr');
+      if (button.disabled) return;
       const st = activeShowtime;
       const date = st?.date || document.getElementById('dateInput').value || getTodayStr();
       const time = st?.start_time || document.getElementById('timeInput').value || '19:00';
       const movie = st?.movie_name || document.getElementById('movieInput').value.trim() || 'CineSight Movie';
-      const showId = st?.show_id || `${date}T${time}`;
+      const showId = st?.show_id;
       const room = selectedRoom;
       const roomName = st?.room_name || ROOMS[room]?.name || room;
 
       const seats = Array.from(selectedSeats).sort();
-      if (seats.length === 0) {
-        alert('Vui lòng chạm hoặc kéo chuột chọn ít nhất 1 ghế trên sơ đồ Camera Hồng Ngoại!');
+      const statusMsg = document.getElementById('createStatusMsg');
+      statusMsg.style.color = '#FCA5A5';
+      const token = getTicketIssuerToken();
+      if (!token) {
+        statusMsg.textContent = 'Hãy đăng nhập Web Admin bằng tài khoản Quản lý rồi mở Tạo vé từ mục Soát vé.';
+        return;
+      }
+      if (!showId || seats.length === 0) {
+        statusMsg.textContent = 'Vui lòng chọn suất chiếu và ít nhất một ghế.';
         return;
       }
 
@@ -2747,6 +2692,7 @@
       const container = document.getElementById('ticketsContainer');
       container.innerHTML = '';
       generatedTicketsData = [];
+      document.getElementById('totalCountDisplay').textContent = '0';
 
       const sampleNames = [
         'Nguyễn Văn An', 'Trần Thị Bình', 'Lê Hoàng Cường', 'Phạm Minh Đức',
@@ -2754,20 +2700,16 @@
         'Phạm Ngọc Linh', 'Trần Thanh Thảo'
       ];
 
-      const ticketsToBuild = seats.map((seat, idx) => {
+      const unsignedTickets = seats.map((seat, idx) => {
         const cust = sampleNames[idx % sampleNames.length];
         const randId = Math.floor(1000 + Math.random() * 9000);
         const cleanSeat = normalizeSeatCode(seat);
         const tId = `TICK-${room.toUpperCase()}-${cleanSeat}-${randId}`;
-        const tier = getSeatTier(cleanSeat);
-        const sig = signTicketQR(room, showId, tId, cleanSeat);
         return {
           ticket: tId,
           room,
           roomName,
           seat: cleanSeat,
-          tier,
-          sig,
           show: showId,
           time,
           date,
@@ -2777,21 +2719,35 @@
         };
       });
 
+      button.disabled = true;
+      statusMsg.textContent = 'Đang yêu cầu máy chủ ký vé…';
+      let ticketsToBuild;
+      try {
+        const response = await fetch(API_BASE + '/api/v1/tickets/sign', {
+          method: 'POST',
+          headers: apiHeaders({ 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }),
+          body: JSON.stringify({ room_id: room, show_id: showId, tickets: unsignedTickets })
+        });
+        if (response.status === 401 || response.status === 403) {
+          throw new Error('Hãy đăng nhập lại Web Admin bằng tài khoản Quản lý rồi mở lại trang Tạo vé.');
+        }
+        const result = await response.json();
+        if (!response.ok || result.status !== 'success') {
+          throw new Error(result.error || 'Máy chủ chưa ký được vé.');
+        }
+        ticketsToBuild = validateSignedTickets(result.tickets, unsignedTickets, room, showId);
+      } catch (error) {
+        statusMsg.textContent = error.message || 'Không thể kết nối máy chủ để ký vé.';
+        return;
+      } finally {
+        button.disabled = false;
+      }
+
       generatedTicketsData = ticketsToBuild;
       document.getElementById('totalCountDisplay').innerText = ticketsToBuild.length;
 
       ticketsToBuild.forEach((item, index) => {
-        const payload = {
-          ticket: item.ticket,
-          room: item.room,
-          seat: item.seat,
-          tier: item.tier,
-          show: item.show,
-          sig: item.sig,
-          customer: item.customer,
-          movie: item.movie
-        };
-        const jsonStr = JSON.stringify(payload);
+        const jsonStr = JSON.stringify(ticketQrPayload(item));
         const tierLabel = item.tier === 'VIP' ? 'GHẾ VIP' : (item.tier === 'COUPLE' ? 'GHẾ ĐÔI' : 'GHẾ THƯỜNG');
         const tierBadgeCls = item.tier === 'VIP' ? 'vip' : (item.tier === 'COUPLE' ? 'couple' : '');
 
@@ -2820,7 +2776,7 @@
           </div>
 
           <div class="ticket-actions">
-            <button type="button" class="btn-sm" onclick="downloadSingleQR(${index}, '${escapeHtml(item.seat)}')">Tải ảnh QR</button>
+            <button type="button" class="btn-sm" onclick="downloadSingleQR(${index})">Tải ảnh QR</button>
             <button type="button" class="btn-sm" onclick="copySingleJSON(${index})">Copy JSON</button>
           </div>
         `;
@@ -2841,36 +2797,27 @@
         }
       });
 
-      const statusMsg = document.getElementById('createStatusMsg');
       statusMsg.style.color = '#34D399';
-      statusMsg.innerHTML = `✓ Đã tạo <strong>${ticketsToBuild.length}</strong> vé QR ký số HMAC-SHA256 cho ${escapeHtml(roomName)} (${escapeHtml(time)})!`;
+      statusMsg.innerHTML = `✓ Đã tạo <strong>${ticketsToBuild.length}</strong> vé QR ký số Ed25519 cho ${escapeHtml(roomName)} (${escapeHtml(time)})!`;
 
       document.getElementById('outputSection').scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
 
-    function downloadSingleQR(index, seat) {
+    function downloadSingleQR(index) {
+      const item = generatedTicketsData[index];
       const qrEl = document.getElementById(`qr_box_${index}`);
-      const img = qrEl.querySelector('img') || qrEl.querySelector('canvas');
-      if (!img) return;
+      const img = qrEl?.querySelector('img') || qrEl?.querySelector('canvas');
+      if (!item || !img) return;
       const link = document.createElement('a');
-      link.download = `VE_${selectedRoom.toUpperCase()}_${seat}.png`;
+      link.download = `VE_${item.room.toUpperCase()}_${item.seat}.png`;
       link.href = img.src || img.toDataURL("image/png");
       link.click();
     }
 
     function copySingleJSON(index) {
       const item = generatedTicketsData[index];
-      const payload = {
-        ticket: item.ticket,
-        room: item.room,
-        seat: item.seat,
-        tier: item.tier,
-        show: item.show,
-        sig: item.sig,
-        customer: item.customer,
-        movie: item.movie
-      };
-      navigator.clipboard.writeText(JSON.stringify(payload, null, 2)).then(() => {
+      if (!item) return;
+      navigator.clipboard.writeText(JSON.stringify(ticketQrPayload(item), null, 2)).then(() => {
         alert(`Đã copy mã JSON của vé ${item.ticket} (Ghế ${item.seat})!`);
       });
     }
@@ -2880,16 +2827,7 @@
         alert('Chưa có vé nào được tạo!');
         return;
       }
-      const list = generatedTicketsData.map(item => ({
-        ticket: item.ticket,
-        room: item.room,
-        seat: item.seat,
-        tier: item.tier,
-        show: item.show,
-        sig: item.sig,
-        customer: item.customer,
-        movie: item.movie
-      }));
+      const list = generatedTicketsData.map(ticketQrPayload);
       navigator.clipboard.writeText(JSON.stringify(list, null, 2)).then(() => {
         alert(`Đã sao chép toàn bộ ${list.length} vé dưới dạng JSON!`);
       });
@@ -2898,7 +2836,8 @@
     async function syncDirectToServer() {
       if (generatedTicketsData.length === 0) {
         if (selectedSeats.size > 0) {
-          generateQRCodes();
+          await generateQRCodes();
+          if (generatedTicketsData.length === 0) return;
         } else {
           alert('Vui lòng chọn ghế và tạo mã QR trước khi đồng bộ lên server!');
           return;
@@ -2907,6 +2846,12 @@
 
       const statusEl = document.getElementById('syncStatus');
       statusEl.style.display = 'block';
+      const token = getTicketIssuerToken();
+      if (!token) {
+        statusEl.style.color = '#F87171';
+        statusEl.textContent = 'Hãy đăng nhập lại Web Admin trên máy chủ đã ký các vé này.';
+        return;
+      }
       statusEl.style.color = '#38BDF8';
       statusEl.innerText = `Đang đồng bộ ${generatedTicketsData.length} vé lên ${API_BASE}...`;
 
@@ -2928,13 +2873,14 @@
       try {
         const res = await fetch(`${API_BASE}/api/v1/sync_tickets`, {
           method: 'POST',
-          headers: apiHeaders({ 'X-Camera-Key': 'CINESIGHT_CAM_SECURE_2026' }),
+          headers: apiHeaders({ Authorization: 'Bearer ' + token }),
           body: formData
         });
         const data = await res.json();
         if (res.ok && data.status === 'success') {
-          statusEl.style.color = '#34D399';
-          statusEl.innerText = `✓ Đồng bộ thành công ${ticketsArray.length} vé (${roomId.toUpperCase()} · ${showId}) lên Server AI!`;
+          const rejected = (data.forged_tickets?.length || 0) + (data.conflicts?.length || 0);
+          statusEl.style.color = rejected ? '#F87171' : '#34D399';
+          statusEl.innerText = `Đã lưu ${data.saved_count ?? 0}/${ticketsArray.length} vé. ${rejected ? `${rejected} vé bị từ chối hoặc trùng.` : 'Máy chủ đã nhận lượt đồng bộ.'}`;
           // Làm mới trạng thái ghế đã có vé trên sơ đồ Camera & đếm vé trên thẻ suất chiếu
           await loadRoomSeatsAndRenderMap();
           await refreshShowtimes(true);

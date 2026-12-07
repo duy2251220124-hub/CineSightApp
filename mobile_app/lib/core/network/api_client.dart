@@ -1,16 +1,15 @@
 import 'package:flutter/foundation.dart';
 import 'package:dio/dio.dart';
-import 'package:crypto/crypto.dart';
+import 'package:cryptography/cryptography.dart';
 
 import 'dart:convert';
+import 'dart:math';
 
 import '../database/hive_service.dart';
 
 class ApiClient {
   static String get baseUrl => HiveService.getServerUrl();
 
-  /// Khóa bí mật HMAC-SHA256 dùng để xác thực chữ ký số mã QR vé ngay cả khi Offline 100% (UC03/UC04)
-  static const String qrHmacSecret = 'CINESIGHT_QR_HMAC_2026_SECRET_KEY';
   static const Set<String> vipRows = {'F', 'G', 'H', 'I', 'J'};
 
   /// Chuẩn hóa mã ghế (A1 -> A01, 'g9' -> 'G09', 'C 4' -> 'C04', 'f12' -> 'F12')
@@ -41,44 +40,60 @@ class ApiClient {
     return vipRows.contains(clean[0]) ? 'VIP' : 'STANDARD';
   }
 
-  /// Tạo chữ ký số HMAC-SHA256 (16 ký tự hex đầu) khớp với backend security.py
-  static String signTicketQr({
-    required String room,
-    required String show,
-    required String ticket,
-    required String seat,
-  }) {
-    final cleanRoom = normalizeRoomId(room);
-    final cleanShow = show.trim();
-    final cleanTicket = ticket.trim();
-    final cleanSeat = normalizeSeatCode(seat);
-    final canonical = '$cleanRoom|$cleanShow|$cleanTicket|$cleanSeat';
-    final hmac = Hmac(sha256, utf8.encode(qrHmacSecret));
-    final digest = hmac.convert(utf8.encode(canonical)).toString();
-    return digest.substring(0, 16);
+  static final _ticketSignatureAlgorithm = Ed25519();
+  static SimplePublicKey? _ticketQrPublicKey;
+  static bool get canVerifyTicketQr => _ticketQrPublicKey != null;
+
+  static SimplePublicKey? _decodeTicketQrPublicKey(String? encoded) {
+    if (encoded == null || encoded.length != 43) return null;
+    try {
+      final key = base64Url.decode(base64Url.normalize(encoded));
+      return key.length == 32
+          ? SimplePublicKey(key, type: KeyPairType.ed25519)
+          : null;
+    } on FormatException {
+      return null;
+    }
   }
 
-  /// Kiểm tra chữ ký số HMAC-SHA256 trên mã QR vé (chống vé giả mạo Offline & Online)
-  static bool verifyTicketQrSignature({
+  @visibleForTesting
+  static void setTicketQrPublicKeyForTest(String encoded) {
+    _ticketQrPublicKey = _decodeTicketQrPublicKey(encoded);
+  }
+
+  /// Kiểm tra QR bằng khóa công khai nhận trong lúc đăng nhập.
+  static Future<bool> verifyTicketQrSignature({
     required String room,
     required String show,
     required String ticket,
     required String seat,
     required String? signature,
-  }) {
-    if (signature == null || signature.trim().isEmpty) return false;
-    final cleanSig = signature.trim().toLowerCase();
-    final expected = signTicketQr(
-      room: room,
-      show: show,
-      ticket: ticket,
-      seat: seat,
-    ).toLowerCase();
-    return cleanSig == expected;
+  }) async {
+    const prefix = 'ed25519.';
+    final key = _ticketQrPublicKey;
+    final signed = signature?.trim();
+    if (key == null || signed == null || !signed.startsWith(prefix)) {
+      return false;
+    }
+    final encoded = signed.substring(prefix.length);
+    if (encoded.length != 86) return false;
+    try {
+      final bytes = base64Url.decode(base64Url.normalize(encoded));
+      if (bytes.length != 64) return false;
+      final canonical =
+          '${normalizeRoomId(room)}|${show.trim()}|${ticket.trim()}|${normalizeSeatCode(seat)}';
+      return await _ticketSignatureAlgorithm.verify(
+        utf8.encode(canonical),
+        signature: Signature(bytes, publicKey: key),
+      );
+    } on FormatException {
+      return false;
+    }
   }
 
   /// Danh sách xung đột quét trùng đa thiết bị từ lần đồng bộ gần nhất
   static List<Map<String, dynamic>> lastSyncConflicts = [];
+  static String? lastTicketSyncError;
 
   /// Cập nhật địa chỉ máy chủ động mà không cần build lại APK
   static void updateBaseUrl(String newUrl) {
@@ -156,6 +171,7 @@ class ApiClient {
   static void logout() {
     currentUser = null;
     authToken = null;
+    _ticketQrPublicKey = null;
     _roomScanCooldownUntil.clear();
     _globalScanCooldownUntil = null;
     lastManualScanSummary = null;
@@ -230,6 +246,9 @@ class ApiClient {
       if (response.statusCode == 200) {
         currentUser = response.data['user'];
         authToken = response.data['token']?.toString();
+        _ticketQrPublicKey = _decodeTicketQrPublicKey(
+          response.data['ticket_qr_public_key']?.toString(),
+        );
         if (authToken != null && authToken!.isNotEmpty) {
           _dio.options.headers['Authorization'] = 'Bearer $authToken';
         }
@@ -282,6 +301,7 @@ class ApiClient {
 
   /// Hàm đóng gói danh sách vé quét được bắn lên AI Server (kèm chữ ký số & device_id)
   static Future<bool> syncTicketsToServer(String roomId, String showId) async {
+    lastTicketSyncError = null;
     try {
       final rawTickets = HiveService.getAllScannedTickets();
       if (rawTickets.isEmpty) return true; // Không có gì để đồng bộ
@@ -336,7 +356,7 @@ class ApiClient {
               '/api/v1/sync_tickets',
               data: formData,
             );
-            if (response.statusCode == 200) {
+            if (response.statusCode == 200 && response.data?['status'] == 'success') {
               debugPrint(
                 '[NETWORK] Đồng bộ thành công ${tickets.length} vé cho phòng $rId, suất $sId',
               );
@@ -348,7 +368,31 @@ class ApiClient {
                   }
                 }
               }
-              successfullySyncedRawTickets.addAll(rawList);
+              final forged = response.data?['forged_tickets'];
+              final rejected = <(String, String)>{};
+              if (forged is List) {
+                for (final item in forged.whereType<Map>()) {
+                  rejected.add((
+                    item['ticket']?.toString().trim() ?? '',
+                    normalizeSeatCode(item['seat']?.toString() ?? ''),
+                  ));
+                }
+              }
+              if (rejected.isNotEmpty) {
+                allSuccess = false;
+                lastTicketSyncError =
+                    'Có vé chưa đồng bộ vì chữ ký không được máy chủ chấp nhận. Cần đối soát với quản lý.';
+              }
+              for (var i = 0; i < tickets.length; i++) {
+                final sent = tickets[i];
+                final identity = (
+                  sent['ticket']?.toString().trim() ?? '',
+                  normalizeSeatCode(sent['seat']?.toString() ?? ''),
+                );
+                if (!rejected.contains(identity)) {
+                  successfullySyncedRawTickets.add(rawList[i]);
+                }
+              }
             } else {
               allSuccess = false;
             }
@@ -515,23 +559,21 @@ class ApiClient {
     }
   }
 
-  static Future<List<dynamic>> fetchTickets(
+  static Future<List<String>> fetchScannedSeatIds(
     String roomId,
     String showId,
   ) async {
-    try {
-      final response = await _dio.get(
-        '/api/v1/tickets',
-        queryParameters: {'room_id': roomId, 'show_id': showId},
-      );
-      if (response.statusCode == 200 && response.data['status'] == 'success') {
-        return response.data['tickets'] ?? [];
-      }
-      return [];
-    } catch (e) {
-      debugPrint('[NETWORK] Lỗi fetchTickets: $e');
-      return [];
+    final response = await _dio.get(
+      '/api/v1/tickets/seats',
+      queryParameters: {'room_id': roomId, 'show_id': showId},
+    );
+    final data = response.data;
+    if (data is! Map ||
+        data['status'] != 'success' ||
+        data['seat_ids'] is! List) {
+      throw const FormatException('Phản hồi danh sách ghế không hợp lệ');
     }
+    return (data['seat_ids'] as List).cast<String>().toList();
   }
 
   static Future<Map<String, dynamic>> createIncident({
@@ -782,9 +824,14 @@ class ApiClient {
       };
     }
     try {
+      final random = Random.secure();
+      final bytes = List.generate(16, (_) => random.nextInt(256));
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      final scanId = bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
       final response = await _dio.post(
         '/api/v1/rooms/$cleanRoom/scan_now',
-        data: {'show_id': cleanShow},
+        data: {'show_id': cleanShow, 'scan_id': scanId},
         options: Options(receiveTimeout: const Duration(seconds: 30)),
       );
       if (response.statusCode == 200 &&

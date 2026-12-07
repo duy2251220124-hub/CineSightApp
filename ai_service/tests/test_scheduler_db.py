@@ -244,7 +244,9 @@ class TestSchedulerDB(unittest.TestCase):
                 show_id TEXT,
                 trigger_source TEXT,
                 timestamp TEXT,
-                resolved INTEGER DEFAULT 0
+                resolved INTEGER DEFAULT 0,
+                resolution TEXT,
+                resolved_at TEXT
             )
         """)
         recent = (now - timedelta(minutes=5)).isoformat()
@@ -267,6 +269,9 @@ class TestSchedulerDB(unittest.TestCase):
             cursor.execute("SELECT id FROM alerts WHERE resolved=0 ORDER BY id").fetchall(),
             [(1,), (2,), (6,)],
         )
+        self.assertEqual(cursor.execute(
+            "SELECT COUNT(*) FROM alerts WHERE resolved=1 AND resolution='showtime_finished' AND resolved_at IS NOT NULL"
+        ).fetchone()[0], 3)
 if __name__ == "__main__":
     unittest.main()
 

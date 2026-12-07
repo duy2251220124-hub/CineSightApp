@@ -14,7 +14,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 
 TZ_VN = timezone(timedelta(hours=7))
-DEFAULT_DB_PATH = os.path.join(os.path.dirname(__file__), "cinesight.db")
+DEFAULT_DB_PATH = os.environ.get("CINESIGHT_DB_PATH") or os.path.join(os.path.dirname(__file__), "cinesight.db")
 VALID_AGE_RATINGS = ("P", "K", "T13", "T16", "T18")
 VALID_PRIORITY_TIERS = ("blockbuster", "standard", "limited")
 VALID_FORMAT_TYPES = ("2D Phụ đề", "2D Lồng tiếng", "3D Phụ đề", "3D Lồng tiếng", "IMAX 2D", "IMAX 3D")

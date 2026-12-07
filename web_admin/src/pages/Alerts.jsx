@@ -42,11 +42,12 @@ const formatShowTime = (showId) => {
 const formatAlertTypeLabel = (type) => {
   switch (type) {
     case 'illegal_occupant': return 'Ngồi không vé / Sai ghế';
-    case 'missing_guest': return 'Đã quét vé nhưng trống';
+    case 'missing_guest': return 'Ghế đã soát vé nhưng vắng người ngồi';
     case 'duplicate_scan': return 'Quét trùng đa thiết bị';
     case 'forged_ticket': return 'Vé giả chữ ký số';
     case 'over_capacity': return 'Cảnh báo vượt ngưỡng tải';
     case 'damaged_seat': return 'Ghế hư hỏng';
+    case 'suspected_phone_usage': return 'Nghi dùng điện thoại';
     default: return type || 'Cảnh báo';
   }
 };
@@ -216,7 +217,7 @@ export default function Alerts() {
   const selectedSeatAlertMap = useMemo(() => {
     const m = new Map();
     selectedGroupAlerts.forEach(a => {
-      if (a.seat_id) m.set(normSeat(a.seat_id), a);
+      if (a.seat_id && a.alert_type !== 'suspected_phone_usage') m.set(normSeat(a.seat_id), a);
     });
     return m;
   }, [selectedGroupAlerts]);
@@ -225,7 +226,6 @@ export default function Alerts() {
   const kpi = useMemo(() => {
     let violationSeats = 0;
     let missingSeats = 0;
-    let hoppingPairs = 0;
     let overCapRooms = 0;
     groupedLive.forEach(g => {
       const viol = new Set([
@@ -235,14 +235,12 @@ export default function Alerts() {
       ]);
       violationSeats += viol.size;
       missingSeats += (g.missing_seats || []).length;
-      hoppingPairs += (g.vip_seat_hopping || []).length;
       if (g.over_capacity) overCapRooms += 1;
     });
     return {
       roomsCount: groupedLive.length,
       violationSeats,
       missingSeats,
-      hoppingPairs,
       overCapRooms,
     };
   }, [groupedLive]);
@@ -269,6 +267,7 @@ export default function Alerts() {
           violationSeats: [],
           missingSeats: [],
           overCapacity: false,
+          phoneSeats: [],
           items: [],
         });
       }
@@ -284,6 +283,8 @@ export default function Alerts() {
         const sid = normSeat(a.seat_id);
         if (VIOLATION_TYPES.has(a.alert_type)) {
           if (!grp.violationSeats.includes(sid)) grp.violationSeats.push(sid);
+        } else if (a.alert_type === 'suspected_phone_usage') {
+          if (!grp.phoneSeats.includes(sid)) grp.phoneSeats.push(sid);
         } else {
           if (!grp.missingSeats.includes(sid)) grp.missingSeats.push(sid);
         }
@@ -620,13 +621,13 @@ export default function Alerts() {
         </div>
 
         <div className="soc-panel" style={{ padding: '12px 14px', borderLeft: '4px solid #D97706' }}>
-          <div className="stat-label">Vắng mặt & Nhảy VIP</div>
+          <div className="stat-label">Ghế đã soát vé nhưng trống</div>
           <div style={{ display: 'flex', alignItems: 'baseline', gap: 6, marginTop: 6 }}>
             <span style={{ fontSize: 26, fontWeight: 800, color: '#D97706', lineHeight: 1 }}>
               {kpi.missingSeats}
             </span>
             <span style={{ fontSize: 12, color: '#64748B', fontWeight: 600 }}>
-              ghế trống {kpi.hoppingPairs > 0 ? `· ${kpi.hoppingPairs} nhảy VIP` : ''}
+              ghế trống
             </span>
           </div>
         </div>
@@ -749,6 +750,9 @@ export default function Alerts() {
                             Suất {formatShowTime(g.show_id)}
                             {g.over_capacity && (
                               <span style={{ color: '#D97706', marginLeft: 6 }}>• Vượt ngưỡng</span>
+                            )}
+                            {g.phone_usage_seats?.length > 0 && (
+                              <span style={{ color: '#6D28D9', marginLeft: 6 }}>· {g.phone_usage_seats.length} ghế nghi dùng điện thoại</span>
                             )}
                           </div>
                           <div style={{ display: 'flex', gap: 10, fontSize: 11.5, color: '#334155', fontWeight: 600 }}>
@@ -873,11 +877,11 @@ export default function Alerts() {
                         }}
                       >
                         <Check size={15} />
-                        Xử lý toàn bộ phòng ({selectedViolationSeats.length + selectedMissingSeats.length} ghế)
+                        Xử lý toàn bộ phòng ({selectedGroup.seat_alerts_count ?? selectedViolationSeats.length + selectedMissingSeats.length} ghế)
                       </button>
                       <button
                         className="soc-btn"
-                        disabled={busyAction}
+                        disabled={busyAction || (selectedGroup.phone_usage_seats?.length > 0 && !selectedGroup.illegal_seats?.length)}
                         onClick={() =>
                           handleResolveEntireRoom(
                             selectedGroup.room_id,
@@ -1573,7 +1577,7 @@ export default function Alerts() {
                               padding: '10px 12px',
                               borderRadius: 8,
                               background: '#FFFFFF',
-                              border: '1.5px solid #DC2626',
+                              border: `1.5px solid ${focusedAlert.alert_type === 'missing_guest' ? '#D97706' : '#DC2626'}`,
                               display: 'flex',
                               justifyContent: 'space-between',
                               alignItems: 'center',
@@ -1583,7 +1587,7 @@ export default function Alerts() {
                           >
                             <div>
                               <div style={{ fontSize: 13, fontWeight: 800, color: '#0F172A' }}>
-                                Ghế <span className="mono" style={{ color: '#DC2626' }}>{focusedAlert.seat_id}</span>
+                                Ghế <span className="mono" style={{ color: focusedAlert.alert_type === 'missing_guest' ? '#92400E' : '#DC2626' }}>{focusedAlert.seat_id}</span>
                                 {focusedAlert.seat_tier && (
                                   <span style={{ fontSize: 11, color: '#64748B', marginLeft: 6 }}>
                                     (Hạng {focusedAlert.seat_tier})
@@ -1592,7 +1596,6 @@ export default function Alerts() {
                               </div>
                               <div style={{ fontSize: 12, color: '#475569' }}>
                                 {formatAlertTypeLabel(focusedAlert.alert_type)}
-                                {focusedAlert.hopping_message ? ` • ${focusedAlert.hopping_message}` : ''}
                               </div>
                             </div>
                             <div style={{ display: 'flex', gap: 6 }}>
@@ -1620,29 +1623,22 @@ export default function Alerts() {
 
                     {/* RIGHT SUMMARY: ROW-GROUPED SEAT CHIPS (FAST 2-SECOND SCAN!) */}
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                      {/* VIP Seat Hopping callout */}
-                      {selectedGroup.vip_seat_hopping && selectedGroup.vip_seat_hopping.length > 0 && (
-                        <div
-                          style={{
-                            padding: '10px 12px',
-                            borderRadius: 8,
-                            background: '#FFFBEB',
-                            border: '1px solid #FCD34D',
-                            color: '#92400E',
-                            fontSize: 12.5,
-                          }}
-                        >
-                          <div style={{ fontWeight: 800, marginBottom: 4 }}>
-                            Nghi vấn tự ý nâng hạng VIP ({selectedGroup.vip_seat_hopping.length})
-                          </div>
-                          {selectedGroup.vip_seat_hopping.map((h, i) => (
-                            <div key={i} style={{ fontSize: 12 }}>
-                              • Ghế Thường <strong>{h.from_seat}</strong> → VIP <strong>{h.to_seat}</strong>
+                      {selectedGroup.phone_usage_seats?.length > 0 && (
+                        <div style={{ display: 'grid', gap: 8, padding: '12px', border: '1px solid #DDD6FE', borderRadius: 8, background: '#F5F3FF', color: '#5B21B6', fontSize: 12 }}>
+                          <strong>Nghi dùng điện thoại</strong>
+                          <span>{snapshotInfo?.seat_regions?.some(region => region.status === 'phone_usage')
+                            ? 'Đối chiếu các ghế khoanh tím trên ảnh camera.'
+                            : 'Kiểm tra ảnh nguồn của lượt quét hoặc quan sát tại ghế.'}</span>
+                          {selectedGroupAlerts.filter(a => a.alert_type === 'suspected_phone_usage').map(a => (
+                            <div key={a.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                              <strong>Ghế {a.seat_id}</strong>
+                              <button type="button" className="soc-btn" disabled={busyAction} onClick={() => handleResolveSingleSeat(a, 'violation_handled')}>
+                                Đã kiểm tra
+                              </button>
                             </div>
                           ))}
                         </div>
                       )}
-
                       {/* Violating seats grouped by row */}
                       <div
                         style={{
@@ -1737,7 +1733,7 @@ export default function Alerts() {
                               justifyContent: 'space-between',
                             }}
                           >
-                            <span>GHẾ ĐÃ QUÉT VÉ NHƯNG TRỐNG</span>
+                            <span>GHẾ ĐÃ SOÁT VÉ NHƯNG VẮNG NGƯỜI NGỒI</span>
                             <span>{selectedMissingSeats.length} ghế</span>
                           </div>
                           <div style={{ padding: '10px 12px', display: 'flex', flexWrap: 'wrap', gap: 5 }}>
@@ -1762,6 +1758,11 @@ export default function Alerts() {
                               </button>
                             ))}
                           </div>
+                          {selectedGroup.seat_change_suggestion && (
+                            <p style={{ margin: '0 12px 10px', color: '#92400E', fontSize: 12, lineHeight: 1.5 }}>
+                              <strong>Dự đoán</strong> · {selectedGroup.seat_change_suggestion.from_seat} vắng, khách có thể đã đổi chỗ sang {selectedGroup.seat_change_suggestion.to_seat}.
+                            </p>
+                          )}
                         </div>
                       )}
 
@@ -1864,6 +1865,7 @@ export default function Alerts() {
               <option value="duplicate_scan">Quét trùng đa thiết bị</option>
               <option value="forged_ticket">Vé giả chữ ký số</option>
               <option value="over_capacity">Vượt ngưỡng tải</option>
+              <option value="suspected_phone_usage">Nghi dùng điện thoại</option>
             </select>
 
             <select
@@ -1967,6 +1969,11 @@ export default function Alerts() {
                               }}
                             >
                               {sess.missingSeats.length} ghế vắng
+                            </span>
+                          )}
+                          {sess.phoneSeats.length > 0 && (
+                            <span style={{ color: '#6D28D9', fontSize: 11, fontWeight: 700 }}>
+                              Nghi dùng điện thoại · {sess.phoneSeats.join(', ')}
                             </span>
                           )}
                           {sess.overCapacity && (

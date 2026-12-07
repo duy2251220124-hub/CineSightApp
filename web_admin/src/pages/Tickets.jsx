@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
-import { getTicketsList, getShowtimes } from '../api/cineSightApi';
+import { API_BASE, getTicketsList, getShowtimes } from '../api/cineSightApi';
 import '../styles/dashboard.css';
 
 function getTodayIso() {
@@ -140,6 +140,9 @@ export default function Tickets() {
             </div>
           </div>
 
+          <a className="soc-btn primary" href={`${API_BASE}/qr-generator`} style={{ textDecoration: 'none', whiteSpace: 'nowrap' }}>
+            Tạo vé ngay
+          </a>
           <button
             onClick={fetchTickets}
             disabled={loading}

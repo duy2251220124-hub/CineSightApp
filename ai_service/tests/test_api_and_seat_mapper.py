@@ -1,14 +1,21 @@
 import io
+from contextlib import closing
+from datetime import datetime, timedelta
 import json
 import os
+from pathlib import Path
 import sqlite3
 import sys
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fastapi.testclient import TestClient
 import main
+import database
 from database import (
     DB_PATH,
     create_incident,
@@ -62,6 +69,7 @@ class TestSeatMapperAndSecurity(unittest.TestCase):
     def test_2_bearer_token_signing_and_expiration(self):
         """Kiểm thử tạo, xác thực, giả mạo và hết hạn Bearer Token (Điểm 1A)."""
         tok = create_token(user_id=2, now=1_700_000_000)
+        self.assertEqual(len(tok.split('.')), 3)
         self.assertEqual(verify_token(tok, now=1_700_000_100), 2)
         # Quá hạn
         self.assertIsNone(verify_token(tok, now=1_700_200_000))
@@ -126,7 +134,170 @@ class TestSeatMapperAndSecurity(unittest.TestCase):
 class TestApiAndStrictRules(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        snapshots = cls.enterClassContext(TemporaryDirectory())
+        cls.enterClassContext(patch("scan_snapshot.SCAN_SNAPSHOTS_DIR", snapshots))
         cls.client = TestClient(main.app)
+
+    def test_sensitive_ticket_and_incident_routes_require_manager(self):
+        routes = (
+            ("POST", "/api/v1/tickets/sign", {"room_id": "room1", "show_id": "2026-12-05T15:05", "tickets": []}),
+            ("GET", "/api/v1/employees", None),
+            ("GET", "/api/v1/tickets?room_id=room1", None),
+            ("DELETE", "/api/v1/tickets", None),
+            ("DELETE", "/api/v1/incidents/resolved/clear", None),
+            ("DELETE", "/api/v1/incidents/123", None),
+        )
+        headers = {"Authorization": f"Bearer {create_token(41)}"}
+        with (
+            patch.object(main, "get_employee", return_value={"id": 41, "role": "Soát vé", "is_active": 1}),
+            patch.object(main, "touch_employee_last_seen"),
+        ):
+            for method, path, payload in routes:
+                with self.subTest(method=method, path=path):
+                    self.assertEqual(self.client.request(method, path, json=payload).status_code, 401)
+                    self.assertEqual(self.client.request(method, path, json=payload, headers=headers).status_code, 403)
+
+    def test_manager_signs_qr_and_staff_reads_only_seat_ids(self):
+        from security import verify_ticket_qr_signature
+
+        room = "room1"
+        show = "2026-12-05T15:05"
+        payload = {
+            "room_id": room, "show_id": show,
+            "tickets": [{"ticket": "zz_qr_contract", "seat": "C11", "room": room, "show": show}],
+        }
+        headers = {"Authorization": f"Bearer {create_token(41)}"}
+        seats_data = {"seat_details": [{"seat_id": "C11", "seat_tier": "STANDARD", "status": "active"}]}
+        with (
+            patch.object(main, "get_employee", return_value={"id": 41, "role": "Quản lý", "is_active": 1}) as employee,
+            patch.object(main, "touch_employee_last_seen"),
+            patch.object(main, "showtime_exists", side_effect=lambda r, s: (r, s) == (room, show)),
+            patch.object(main, "get_room_seats_full", return_value=seats_data),
+            patch.object(main, "get_seats", return_value={"C11"}),
+        ):
+            signed = self.client.post("/api/v1/tickets/sign", headers=headers, json=payload)
+            self.assertEqual(signed.status_code, 200)
+            ticket = signed.json()["tickets"][0]
+            self.assertEqual(ticket["v"], 2)
+            self.assertTrue(verify_ticket_qr_signature(room, show, ticket["ticket"], "C11", ticket["sig"]))
+            self.assertFalse(verify_ticket_qr_signature(room, show, ticket["ticket"], "C12", ticket["sig"]))
+            bad = {**payload, "tickets": [{"ticket": "zz_bad_seat", "seat": "C12"}]}
+            self.assertEqual(self.client.post("/api/v1/tickets/sign", headers=headers, json=bad).status_code, 400)
+
+            employee.return_value = {"id": 41, "role": "Soát vé", "is_active": 1}
+            params = {"room_id": room, "show_id": show}
+            route = "/api/v1/tickets/seats"
+            self.assertEqual(self.client.get(route, params=params).status_code, 401)
+            listed = self.client.get(route, params=params, headers=headers)
+            self.assertEqual(listed.status_code, 200)
+            self.assertEqual(listed.json(), {"status": "success", "seat_ids": ["C11"]})
+            self.assertEqual(self.client.get(route, params={**params, "show_id": "all"}, headers=headers).status_code, 404)
+
+    def test_unique_seat_rejects_second_ticket_and_recorded_scan_reports_conflict(self):
+        with TemporaryDirectory() as temp:
+            copy = Path(temp) / "tickets-test.db"
+            source = Path(DB_PATH).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(source, uri=True)) as src, closing(sqlite3.connect(copy)) as dst:
+                src.backup(dst)
+                room, show = dst.execute(
+                    """SELECT s.room_id,s.show_id FROM showtimes s WHERE s.status='scheduled' AND s.room_id='room1'
+                       AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.room_id=s.room_id AND t.show_id=s.show_id AND t.seat_id='C11')
+                       LIMIT 1"""
+                ).fetchone()
+            with patch.object(database, "DB_PATH", str(copy)):
+                first = save_tickets(room, show, [{"ticket": "zz_seat_first", "seat": "C 11"}], require_signature=False)
+                second = save_tickets(room, show, [{"ticket": "zz_seat_second", "seat": "C11"}], require_signature=False)
+                self.assertEqual(first["saved_count"], 1)
+                self.assertEqual(second["saved_count"], 0)
+                self.assertEqual(second["conflicts"][0]["reason"], "different_ticket_same_seat")
+            with closing(sqlite3.connect(copy)) as dst:
+                with self.assertRaises(sqlite3.IntegrityError):
+                    dst.execute("INSERT INTO tickets (room_id,show_id,ticket_id,seat_id) VALUES (?,?,?,?)",
+                                (room, show, "zz_seat_direct", "C11"))
+
+    def test_scan_retry_and_next_milestone_keep_one_open_alert(self):
+        with sqlite3.connect(DB_PATH) as conn:
+            room, show = conn.execute(
+                """
+                SELECT room_id, show_id FROM showtimes s WHERE room_id='room1' AND status='scheduled'
+                AND NOT EXISTS (SELECT 1 FROM alerts a WHERE a.room_id=s.room_id AND a.show_id=s.show_id)
+                ORDER BY end_at DESC LIMIT 1
+                """
+            ).fetchone()
+            before = conn.execute("SELECT COALESCE(MAX(id),0) FROM ai_inference_logs").fetchone()[0]
+        scan_key = str(uuid4())
+        frame = main.np.zeros((120, 200, 3), dtype=main.np.uint8)
+        encoded = main.cv2.imencode(".png", frame)[1].tobytes()
+
+        def scan(key, trigger):
+            return self.client.post(
+                "/api/v1/analyze",
+                data={"room_id": room, "show_id": show, "trigger_source": trigger, "scan_id": key},
+                files={"image": ("fixture.png", encoded, "image/png")},
+            )
+
+        try:
+            with (
+                patch.object(main, "model", object()),
+                patch.object(main, "get_seats", return_value={"C11"}),
+                patch.object(main, "match_camera_rooms", return_value=(room,)),
+                patch.object(main, "predict_heads_ir", return_value=[]) as predict,
+                patch.object(main, "process_ai_detections", return_value=({"F11"}, {})),
+                patch.object(main, "save_scan_snapshot"),
+            ):
+                original = scan(scan_key, "AUTO_T_MINUS_3")
+                self.assertEqual(original.status_code, 200, original.text)
+                self.assertEqual(scan(scan_key, "AUTO_T_MINUS_3").json(), original.json())
+                self.assertEqual(scan(scan_key, "AUTO_T_PLUS_25").status_code, 409)
+                self.assertEqual(scan(str(uuid4()), "AUTO_T_PLUS_25").status_code, 200)
+                self.assertEqual(predict.call_count, 2)
+            with sqlite3.connect(DB_PATH) as conn:
+                alerts = conn.execute(
+                    """
+                    SELECT seat_id, COUNT(*) FROM alerts
+                    WHERE room_id=? AND show_id=? AND resolved=0 AND seat_id IS NOT NULL GROUP BY seat_id
+                    """,
+                    (room, show),
+                ).fetchall()
+                self.assertEqual(dict(alerts), {"C11": 1, "F11": 1})
+                self.assertEqual(conn.execute(
+                    "SELECT COUNT(*) FROM ai_inference_logs WHERE room_id=? AND show_id=? AND id>?",
+                    (room, show, before),
+                ).fetchone()[0], 2)
+        finally:
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.execute("DELETE FROM alerts WHERE room_id=? AND show_id=?", (room, show))
+                conn.execute(
+                    "DELETE FROM ai_inference_logs WHERE room_id=? AND show_id=? AND id>?",
+                    (room, show, before),
+                )
+
+    def test_manual_upload_rejects_wrong_or_unverified_room_before_inference(self):
+        frame = main.np.zeros((120, 200, 3), dtype=main.np.uint8)
+        encoded = main.cv2.imencode(".png", frame)[1].tobytes()
+
+        with (
+            patch.object(main, "model", object()),
+            patch.object(main, "showtime_exists", return_value=True),
+            patch.object(main, "load_seats_config", return_value={"A01": []}),
+            patch.object(main, "get_room_by_id", side_effect=lambda room: {"name": room}),
+            patch.object(main, "predict_heads_ir") as predict,
+            patch.object(main, "save_inference_log") as persist,
+        ):
+            for matches, status, code in (
+                (("room3",), 409, "ROOM_IMAGE_MISMATCH"),
+                ((), 422, "ROOM_IMAGE_UNVERIFIED"),
+            ):
+                with self.subTest(matches=matches), patch.object(main, "match_camera_rooms", return_value=matches):
+                    response = self.client.post(
+                        "/api/v1/analyze",
+                        data={"room_id": "room1", "show_id": "2026-12-05T15:05", "trigger_source": "MANUAL_OVERRIDE"},
+                        files={"image": ("room1.png", encoded, "image/png")},
+                    )
+                    self.assertEqual(response.status_code, status)
+                    self.assertEqual(response.json()["code"], code)
+            predict.assert_not_called()
+            persist.assert_not_called()
 
     def test_1_login_returns_token_and_protects_admin_routes(self):
         """Điểm 1A: /api/v1/login trả về token; các API quản trị chặn 401/403 đúng vai trò."""
@@ -137,6 +308,7 @@ class TestApiAndStrictRules(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         body = res.json()
         self.assertIn("token", body)
+        self.assertEqual(len(body["ticket_qr_public_key"]), 43)
         staff_token = body["token"]
         self.assertEqual(body["user"]["id"], 2)
 
@@ -484,6 +656,35 @@ class TestApiAndStrictRules(unittest.TestCase):
 
 
 
+    def test_scheduled_scan_simulation_accepts_only_current_milestones(self):
+        show_id = "2026-12-06T23:50"
+        endpoint = "/api/v1/scheduler/trigger_pre_show"
+        with (
+            patch.object(main, "_analyze_auth_error", return_value=None),
+            patch.object(main, "model", object()),
+            patch.object(main, "showtime_exists", return_value=True),
+            patch.object(main, "_run_auto_snapshot_for_showtime", new_callable=AsyncMock) as run,
+        ):
+            run.side_effect = lambda **kwargs: {"status": "success", **kwargs}
+            for offset, expected_source, expected_clock in (
+                (-3, "AUTO_T_MINUS_3", "2026-12-06T23:47:00+07:00"),
+                (25, "AUTO_T_PLUS_25", "2026-12-07T00:15:00+07:00"),
+            ):
+                with self.subTest(offset=offset):
+                    response = self.client.post(endpoint, json={
+                        "room_id": "room3", "show_id": show_id, "offset_minutes": offset,
+                    })
+                    self.assertEqual(response.status_code, 200, response.text)
+                    body = response.json()
+                    self.assertEqual(body["trigger_source"], expected_source)
+                    self.assertEqual(body["simulated_clock_iso"], expected_clock)
+            response = self.client.post(endpoint, json={
+                "room_id": "room3", "show_id": show_id, "offset_minutes": -5,
+            })
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("T+25", response.json()["error"])
+            self.assertEqual(run.await_count, 2)
+
     def test_7_issue12_scheduler_time_warp_and_idempotent_alert_refresh(self):
         """Vấn đề 12: Bộ lập lịch Time-Warp T-3 phút (AUTO_T_MINUS_3) và tự động gỡ cảnh báo cũ khi khách vào muộn (Idempotent Alert Refresh)."""
         from database import refresh_showtime_alerts, get_active_alerts, get_inference_logs
@@ -498,30 +699,30 @@ class TestApiAndStrictRules(unittest.TestCase):
             max_log_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM ai_inference_logs").fetchone()[0]
             max_alert_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM alerts").fetchone()[0]
 
-            # 1. Kiểm tra Idempotent Alert Refresh: Lúc T-5 khách ghế C04 chưa vào -> missing_guest
+            # 1. Kiểm tra làm mới cảnh báo khi khách ghế C04 vào sau lượt quét đầu.
             refresh_showtime_alerts(
                 valid_room,
                 valid_show,
                 {"illegal_occupants": [], "missing_guests": ["C04"], "over_capacity": False},
             )
-            active_t5 = [
+            active_before = [
                 a for a in get_active_alerts(valid_room)
                 if a["show_id"] == valid_show and a["seat_id"] == "C04" and a["alert_type"] == "missing_guest"
             ]
-            self.assertEqual(len(active_t5), 1)
+            self.assertEqual(len(active_before), 1)
 
-            # Lúc T-3 khách ghế C04 đã vào ngồi đúng ghế -> missing_guests không còn C04 -> tự động đóng cảnh báo cũ
+            # Lượt sau phát hiện khách ngồi đúng ghế và đóng cảnh báo cũ.
             ref_res = refresh_showtime_alerts(
                 valid_room,
                 valid_show,
                 {"illegal_occupants": [], "missing_guests": [], "over_capacity": False},
             )
             self.assertGreaterEqual(ref_res["auto_resolved_count"], 1)
-            active_t3 = [
+            active_after = [
                 a for a in get_active_alerts(valid_room)
                 if a["show_id"] == valid_show and a["seat_id"] == "C04" and a["alert_type"] == "missing_guest"
             ]
-            self.assertEqual(len(active_t3), 0)
+            self.assertEqual(len(active_after), 0)
 
             # 2. Kiểm tra POST /api/v1/scheduler/trigger_pre_show với offset_minutes=-3 -> ghi nhận AUTO_T_MINUS_3
             res_trig = self.client.post(
@@ -667,7 +868,7 @@ class TestApiAndStrictRules(unittest.TestCase):
 
             staff_token = create_token(user_id=2)
 
-            # Lỗi 1.1: Ký số HMAC-SHA256 hợp lệ & phát hiện vé giả mạo chữ ký số
+            # Chữ ký Ed25519 hợp lệ và chữ ký vé cũ bị từ chối.
             sig_ok = sign_ticket_qr(valid_room, valid_show, "TICK-TEST-F01", "F01")
             self.assertTrue(verify_ticket_qr_signature(valid_room, valid_show, "TICK-TEST-F01", "F01", sig_ok))
             self.assertFalse(verify_ticket_qr_signature(valid_room, valid_show, "TICK-TEST-F01", "F01", "0000deadbeef0000"))
@@ -921,6 +1122,57 @@ class TestApiAndStrictRules(unittest.TestCase):
             conn.execute("DELETE FROM alerts WHERE id > ?", (max_alert_id,))
             conn.commit()
             conn.close()
+
+
+class TestAutomaticScanMilestones(unittest.IsolatedAsyncioTestCase):
+    async def test_room_milestones_deduplicate_and_work_across_midnight(self):
+        self.assertEqual(main.SCHEDULER_STATE["milestones_minutes"], [-3, 25])
+        start = datetime.fromisoformat("2026-12-06T23:50:00+07:00")
+        show_id = start.isoformat(timespec="minutes").split("+")[0]
+        next_show_id = "2026-12-07T00:01"
+        with TemporaryDirectory() as temp:
+            db_path = Path(temp) / "zz_scheduled_scans.db"
+
+            def connect():
+                return sqlite3.connect(db_path)
+
+            with closing(connect()) as conn, conn:
+                conn.executescript("""
+                    CREATE TABLE showtimes (room_id TEXT, show_id TEXT, start_at TEXT, end_at TEXT, status TEXT);
+                    CREATE TABLE ai_inference_logs (room_id TEXT, show_id TEXT, trigger_source TEXT, scan_id TEXT);
+                """)
+                conn.executemany("INSERT INTO showtimes VALUES (?, ?, ?, ?, ?)", [
+                    ("room1", show_id, start.isoformat(), "2026-12-07T01:50:00+07:00", "scheduled"),
+                    ("room3", show_id, start.isoformat(), "2026-12-07T01:50:00+07:00", "scheduled"),
+                    ("room2", show_id, start.isoformat(), "2026-12-07T01:50:00+07:00", "cancelled"),
+                    ("room4", next_show_id, "2026-12-07T00:01:00+07:00", "2026-12-07T02:01:00+07:00", "scheduled"),
+                ])
+                # A simulated scan for this source must leave the real schedule intact.
+                conn.execute("INSERT INTO ai_inference_logs VALUES (?, ?, ?, ?)",
+                             ("room3", show_id, "AUTO_T_PLUS_25", str(uuid4())))
+
+            async def record_scan(room_id, show_id, trigger_source, simulated_clock_iso, scan_id):
+                with closing(connect()) as conn, conn:
+                    conn.execute("INSERT INTO ai_inference_logs VALUES (?, ?, ?, ?)",
+                                 (room_id, show_id, trigger_source, str(scan_id)))
+                return room_id, trigger_source
+
+            with (
+                patch("database._connect", side_effect=connect),
+                patch.object(main, "_run_auto_snapshot_for_showtime", side_effect=record_scan),
+            ):
+                self.assertEqual(await main.check_and_run_scheduled_scans(start - timedelta(minutes=5)), [])
+                self.assertCountEqual(await main.check_and_run_scheduled_scans(start - timedelta(minutes=3)), [
+                    ("room1", "AUTO_T_MINUS_3"), ("room3", "AUTO_T_MINUS_3"),
+                ])
+                self.assertEqual(await main.check_and_run_scheduled_scans(start + timedelta(minutes=8)), [
+                    ("room4", "AUTO_T_MINUS_3"),
+                ])
+                after = start + timedelta(minutes=25)
+                self.assertCountEqual(await main.check_and_run_scheduled_scans(after), [
+                    ("room1", "AUTO_T_PLUS_25"), ("room3", "AUTO_T_PLUS_25"),
+                ])
+                self.assertEqual(await main.check_and_run_scheduled_scans(after + timedelta(seconds=15)), [])
 
 
 if __name__ == "__main__":

@@ -9,7 +9,8 @@ import {
   uploadCalibrationImage,
   getShowtimes,
   analyzeRoom,
-  triggerPreShowScan,
+  scanRoomNow,
+  triggerScheduledScan,
   API_BASE,
 } from '../api/cineSightApi';
 import '../styles/dashboard.css';
@@ -18,9 +19,17 @@ const SCREEN_TYPES = ['2D Standard', '2D Laser', '3D', 'IMAX 2D', 'IMAX 3D', '4D
 const SOUND_SYSTEMS = ['Dolby Digital 7.1', 'Dolby Atmos', 'DTS:X', 'IMAX 12-Channel'];
 const POLL_INTERVAL_MS = 5000;
 
-function getTodayIso() {
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+const cinemaDate = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Ho_Chi_Minh', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+
+function getTodayIso(now = Date.now()) {
+  return cinemaDate.format(now);
+}
+
+function findPlayingShow(shows, now) {
+  return shows.find(show => show.status !== 'cancelled'
+    && Date.parse(show.start_at) <= now && now < Date.parse(show.end_at));
 }
 
 function parseShowWindowMinutes(show) {
@@ -80,6 +89,7 @@ function pickBestDefaultShowId(shows) {
 export default function Rooms() {
   const [rooms, setRooms] = useState([]);
   const [todayShows, setTodayShows] = useState([]);
+  const [previousShows, setPreviousShows] = useState([]);
   const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState(null);
 
@@ -123,8 +133,8 @@ export default function Rooms() {
 
   // AI Camera Verification Modal
   const [aiRunModal, setAiRunModal] = useState(null);
-  const [aiModalShows, setAiModalShows] = useState([]);
   const [aiSelectedShowId, setAiSelectedShowId] = useState('');
+  const [detectPhoneUsage, setDetectPhoneUsage] = useState(false);
   const [aiImageFile, setAiImageFile] = useState(null);
   const [aiImagePreview, setAiImagePreview] = useState(null);
   const [aiAnalyzing, setAiAnalyzing] = useState(false);
@@ -139,13 +149,17 @@ export default function Rooms() {
   const fetchRooms = useCallback(async ({ silent = false } = {}) => {
     if (!silent) setLoading(true);
     try {
-      const today = getTodayIso();
-      const [roomsData, showsData] = await Promise.all([
+      const now = Date.now();
+      const today = getTodayIso(now);
+      const yesterday = getTodayIso(now - 24 * 60 * 60 * 1000);
+      const [roomsData, showsData, earlierShows] = await Promise.all([
         getRoomsConfig(),
         getShowtimes(null, today).catch(() => []),
+        getShowtimes(null, yesterday).catch(() => []),
       ]);
       setRooms(roomsData || []);
       setTodayShows(showsData || []);
+      setPreviousShows(earlierShows.filter(show => Date.parse(show.end_at) > now));
     } catch (e) {
       if (!silent) {
         if (e.message !== 'API_MISSING') {
@@ -488,23 +502,36 @@ export default function Rooms() {
   };
 
   // ================= AI VERIFICATION HANDLERS =================
-  const handleOpenAiModal = async (room) => {
+  const handleOpenAiModal = (room, currentPlaying) => {
     setAiRunModal({ roomId: room.room_id, name: room.name });
+    setAiSelectedShowId(currentPlaying?.show_id || '');
+    setDetectPhoneUsage(false);
     setAiAnalysisResult(null);
     setAiError(null);
     setAiImageFile(null);
     setAiImagePreview(null);
+  };
+
+  const aiModalShows = [...previousShows, ...todayShows].filter(show => show.room_id === aiRunModal?.roomId);
+  const activeAiShow = findPlayingShow(aiModalShows, Date.now());
+
+  const handleScanCurrentShow = async () => {
+    const currentShow = findPlayingShow(aiModalShows, Date.now());
+    if (!currentShow) {
+      setAiError('Phòng hiện không có suất đang chiếu để quét camera.');
+      return;
+    }
+    setAiSelectedShowId(currentShow.show_id);
+    setAiAnalyzing(true);
+    setAiAnalysisResult(null);
+    setAiError(null);
     try {
-      const today = getTodayIso();
-      let shows = await getShowtimes(room.room_id, today).catch(() => []);
-      if (!shows || shows.length === 0) {
-        shows = await getShowtimes(room.room_id).catch(() => []);
-      }
-      const list = shows || [];
-      setAiModalShows(list);
-      setAiSelectedShowId(pickBestDefaultShowId(list));
+      const result = await scanRoomNow(aiRunModal.roomId, currentShow.show_id, detectPhoneUsage);
+      setAiAnalysisResult(result);
     } catch (e) {
-      console.error('Lỗi tải danh sách suất chiếu:', e);
+      setAiError(e.response?.data?.error || e.message || 'Lỗi khi quét camera.');
+    } finally {
+      setAiAnalyzing(false);
     }
   };
 
@@ -512,13 +539,14 @@ export default function Rooms() {
     const targetRoom = roomIdOverride || aiRunModal?.roomId;
     const targetShow = showIdOverride || aiSelectedShowId;
     if (!targetRoom || !targetShow) {
-      setAiError('Vui lòng chọn suất chiếu trước khi kích hoạt mốc T-3 / T-5.');
+      setAiError('Vui lòng chọn suất chiếu trước khi mô phỏng mốc quét.');
       return;
     }
     setAiAnalyzing(true);
+    setAiAnalysisResult(null);
     setAiError(null);
     try {
-      const res = await triggerPreShowScan(targetRoom, targetShow, offsetMinutes);
+      const res = await triggerScheduledScan(targetRoom, targetShow, offsetMinutes);
       setAiAnalysisResult(res);
     } catch (e) {
       setAiError(e.response?.data?.error || e.message || 'Lỗi khi kích hoạt bộ lập lịch AI.');
@@ -533,9 +561,10 @@ export default function Rooms() {
       return;
     }
     setAiAnalyzing(true);
+    setAiAnalysisResult(null);
     setAiError(null);
     try {
-      const res = await analyzeRoom(aiRunModal.roomId, aiSelectedShowId, aiImageFile, 'MANUAL_OVERRIDE');
+      const res = await analyzeRoom(aiRunModal.roomId, aiSelectedShowId, aiImageFile, 'MANUAL_OVERRIDE', detectPhoneUsage);
       setAiAnalysisResult(res);
     } catch (e) {
       setAiError(e.response?.data?.error || e.message || 'Lỗi khi gọi AI phân tích.');
@@ -544,28 +573,18 @@ export default function Rooms() {
     }
   };
 
-  const getRoomOperationalBadge = (room) => {
+  const getRoomOperationalBadge = (room, currentPlaying, roomShowsToday) => {
     if (room.status === 'closed') {
       return { text: 'TẠM ĐÓNG', bg: '#FEE2E2', color: '#B91C1C', border: '#FECACA' };
     }
     if (room.status === 'maintenance') {
       return { text: 'ĐANG BẢO TRÌ', bg: '#FEF3C7', color: '#B45309', border: '#FDE68A' };
     }
-    const roomShows = todayShows.filter(s => s.room_id === room.room_id);
-    if (!roomShows.length) {
-      return { text: 'CHƯA CÓ LỊCH HÔM NAY', bg: '#F1F5F9', color: '#64748B', border: '#CBD5E1' };
-    }
-    const now = new Date();
-    const nowMinutes = now.getHours() * 60 + now.getMinutes();
-    const currentPlaying = roomShows.find(s => {
-      if (!s.start_time || !s.end_time) return false;
-      const [sh, sm] = s.start_time.split(':').map(Number);
-      const [eh, em] = s.end_time.split(':').map(Number);
-      const endM = eh * 60 + em < sh * 60 + sm ? eh * 60 + em + 1440 : eh * 60 + em;
-      return nowMinutes >= sh * 60 + sm && nowMinutes <= endM;
-    });
     if (currentPlaying) {
       return { text: `ĐANG CHIẾU: ${currentPlaying.movie_name || 'Phim'}`, bg: '#EFF6FF', color: '#2563EB', border: '#BFDBFE' };
+    }
+    if (!roomShowsToday.length) {
+      return { text: 'CHƯA CÓ LỊCH HÔM NAY', bg: '#F1F5F9', color: '#64748B', border: '#CBD5E1' };
     }
     return { text: 'SẴN SÀNG HOẠT ĐỘNG', bg: '#DCFCE7', color: '#15803D', border: '#BBF7D0' };
   };
@@ -818,8 +837,10 @@ export default function Rooms() {
         }}
       >
         {rooms.map((room) => {
-          const badge = getRoomOperationalBadge(room);
           const roomShowsToday = todayShows.filter(s => s.room_id === room.room_id);
+          const roomShows = [...previousShows.filter(s => s.room_id === room.room_id), ...roomShowsToday];
+          const currentPlaying = findPlayingShow(roomShows, Date.now());
+          const badge = getRoomOperationalBadge(room, currentPlaying, roomShowsToday);
           const showsTodayCount = roomShowsToday.length;
           const roomTicketsToday = roomShowsToday.reduce((sum, s) => sum + (Number(s.sold_tickets_count) || 0), 0);
           const rowRange =
@@ -1024,7 +1045,7 @@ export default function Rooms() {
                   Ảnh Camera
                 </button>
                 <button
-                  onClick={() => handleOpenAiModal(room)}
+                  onClick={() => handleOpenAiModal(room, findPlayingShow(roomShows, Date.now()))}
                   style={{
                     flex: 1,
                     minWidth: 96,
@@ -1788,7 +1809,7 @@ export default function Rooms() {
             {/* Footer Studio */}
             <div style={{ padding: '9px 18px', background: '#F8FAFC', borderTop: '1px solid #CBD5E1', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span style={{ fontSize: 11.5, color: '#64748B' }}>
-                Hạng ghế VIP / Ghế đôi cập nhật tại đây sẽ tự động đồng bộ vào quy tắc đối soát VIP Seat Hopping của AI.
+                Hạng ghế được hiển thị khi đối soát vé và camera.
               </span>
               <button
                 onClick={() => setSeatModalRoom(null)}
@@ -1862,6 +1883,7 @@ export default function Rooms() {
                     <input
                       type="file"
                       accept="image/*"
+                      disabled={aiAnalyzing}
                       style={{ display: 'none' }}
                       onChange={e => setCalibUploadFile(e.target.files?.[0] || null)}
                     />
@@ -1939,43 +1961,55 @@ export default function Rooms() {
 
             <div style={{ padding: '16px 20px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div>
-                <label style={{ display: 'block', fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 6 }}>1. CHỌN SUẤT CHIẾU ĐỐI SOÁT</label>
+                <label htmlFor="ai-showtime" style={{ display: 'block', fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 6 }}>1. CHỌN SUẤT CHIẾU ĐỐI SOÁT</label>
                 <select
+                  id="ai-showtime"
                   value={aiSelectedShowId}
-                  onChange={e => setAiSelectedShowId(e.target.value)}
+                  disabled={aiAnalyzing}
+                  onChange={e => {
+                    setAiSelectedShowId(e.target.value);
+                    setAiAnalysisResult(null);
+                    setAiError(null);
+                  }}
                   className="soc-input"
                   style={{ width: '100%', boxSizing: 'border-box', fontSize: 13, fontWeight: 600 }}
                 >
-                  {aiModalShows.length === 0 ? (
-                    <option value="">Không có suất chiếu hôm nay</option>
-                  ) : (
-                    aiModalShows.map(s => (
+                  <option value="">{aiModalShows.length ? 'Chọn suất chiếu' : 'Không có suất chiếu hôm nay'}</option>
+                  {aiModalShows.map(s => (
                       <option key={s.show_id} value={s.show_id}>
                         {s.start_time || s.show_id.split('T').pop()} - {s.movie_name || s.title_vi || 'Phim'} ({s.show_id})
                       </option>
-                    ))
-                  )}
+                  ))}
                 </select>
               </div>
 
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: '#334155' }}>
+                <input type="checkbox" checked={detectPhoneUsage} disabled={aiAnalyzing} onChange={e => setDetectPhoneUsage(e.target.checked)} />
+                Thử phát hiện dấu hiệu dùng điện thoại
+              </label>
+
+              <button type="button" className="soc-btn primary" disabled={aiAnalyzing || !activeAiShow} onClick={handleScanCurrentShow}>
+                {activeAiShow ? `Quét camera bây giờ · ${activeAiShow.movie_name || 'Suất đang chiếu'}` : 'Phòng hiện không có suất đang chiếu'}
+              </button>
+
               <div style={{ background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: 8, padding: '12px 14px' }}>
-                <div style={{ fontSize: 12, fontWeight: 700, color: '#0F172A', marginBottom: 6 }}>2A. QUÉT THEO MỐC LỊCH CHIẾU</div>
+                <div style={{ fontSize: 12, fontWeight: 700, color: '#0F172A', marginBottom: 6 }}>2A. MÔ PHỎNG MỐC QUÉT TỰ ĐỘNG</div>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button
                     type="button"
                     disabled={aiAnalyzing || !aiSelectedShowId}
-                    onClick={() => handleTriggerTimeWarp(aiRunModal.roomId, aiSelectedShowId, -5)}
+                    onClick={() => handleTriggerTimeWarp(aiRunModal.roomId, aiSelectedShowId, -3)}
                     style={{ flex: 1, padding: '8px 10px', background: '#FFFFFF', border: '1px solid #CBD5E1', color: '#0F172A', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
                   >
-                    Mốc T-5 phút
+                    T−3 · Trước giờ chiếu
                   </button>
                   <button
                     type="button"
                     disabled={aiAnalyzing || !aiSelectedShowId}
-                    onClick={() => handleTriggerTimeWarp(aiRunModal.roomId, aiSelectedShowId, -3)}
+                    onClick={() => handleTriggerTimeWarp(aiRunModal.roomId, aiSelectedShowId, 25)}
                     style={{ flex: 1, padding: '8px 10px', background: '#16A34A', border: '1px solid #15803D', color: '#FFFFFF', borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}
                   >
-                    Mốc T-3 phút
+                    T+25 · Đang chiếu
                   </button>
                 </div>
               </div>
@@ -2012,24 +2046,24 @@ export default function Rooms() {
               </div>
 
               {aiError && (
-                <div style={{ padding: '8px 12px', background: '#FEF2F2', border: '1px solid #FECACA', borderRadius: 6, color: '#DC2626', fontSize: 12, fontWeight: 600 }}>
+                <div role="alert" style={{ padding: '8px 12px', background: '#FEF2F2', border: '1px solid #FECACA', borderRadius: 6, color: '#DC2626', fontSize: 12, fontWeight: 600 }}>
                   ⚠️ {aiError}
                 </div>
               )}
 
               <button
                 onClick={handleExecuteAi}
-                disabled={aiAnalyzing || !aiImageFile}
+                disabled={aiAnalyzing || !aiImageFile || !aiSelectedShowId}
                 style={{
                   width: '100%',
                   padding: '10px 0',
-                  background: aiAnalyzing || !aiImageFile ? '#94A3B8' : '#2563EB',
+                  background: aiAnalyzing || !aiImageFile || !aiSelectedShowId ? '#94A3B8' : '#2563EB',
                   border: 'none',
                   borderRadius: 6,
                   color: '#FFFFFF',
                   fontSize: 13,
                   fontWeight: 800,
-                  cursor: aiAnalyzing || !aiImageFile ? 'not-allowed' : 'pointer',
+                  cursor: aiAnalyzing || !aiImageFile || !aiSelectedShowId ? 'not-allowed' : 'pointer',
                 }}
               >
                 {aiAnalyzing ? 'Đang phân tích hình ảnh...' : 'Bắt đầu phân tích AI'}
@@ -2058,7 +2092,17 @@ export default function Rooms() {
                   )}
                   {aiAnalysisResult.alerts?.missing_guests?.length > 0 && (
                     <div style={{ background: '#FEFCE8', border: '1px solid #FEF08A', borderRadius: 6, padding: '8px 12px', fontSize: 12, color: '#854D0E', fontWeight: 700 }}>
-                      Vé đã soát nhưng chưa thấy ngồi: {aiAnalysisResult.alerts.missing_guests.join(', ')}
+                      Ghế đã soát vé nhưng vắng người ngồi · {aiAnalysisResult.alerts.missing_guests.join(', ')}
+                      {aiAnalysisResult.alerts.seat_change_suggestion && (
+                        <div style={{ marginTop: 4, fontWeight: 400 }}>
+                          <strong>Dự đoán</strong> · {aiAnalysisResult.alerts.seat_change_suggestion.from_seat} vắng, khách có thể đã đổi chỗ sang {aiAnalysisResult.alerts.seat_change_suggestion.to_seat}.
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {aiAnalysisResult.alerts?.phone_usage_seats?.length > 0 && (
+                    <div style={{ background: '#F5F3FF', border: '1px solid #DDD6FE', borderRadius: 6, padding: '8px 12px', fontSize: 12, color: '#5B21B6', fontWeight: 700 }}>
+                      Nghi dùng điện thoại · {aiAnalysisResult.alerts.phone_usage_seats.join(', ')}
                     </div>
                   )}
                 </div>

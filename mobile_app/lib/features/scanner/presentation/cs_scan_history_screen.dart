@@ -60,7 +60,7 @@ class _CSScanHistoryScreenState extends State<CSScanHistoryScreen> {
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(ApiClient.lastLoginError ?? 'Không thể gửi vé lên máy chủ. Vui lòng kiểm tra mạng hoặc Server URL!'),
+            content: Text(ApiClient.lastTicketSyncError ?? 'Không thể gửi vé lên máy chủ. Vui lòng kiểm tra mạng hoặc Server URL!'),
             backgroundColor: CSAppColors.danger,
           ),
         );

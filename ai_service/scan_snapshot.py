@@ -104,6 +104,7 @@ def save_scan_snapshot(
         "tap_B": sorted(normalize_seat(s) for s in (tap_B or [])),
         "illegal_occupants": sorted(normalize_seat(s) for s in (alert_result or {}).get("illegal_occupants", [])),
         "missing_guests": sorted(normalize_seat(s) for s in (alert_result or {}).get("missing_guests", [])),
+        "phone_usage_seats": sorted(normalize_seat(s) for s in (alert_result or {}).get("phone_usage_seats", [])),
         "seat_boxes": {
             normalize_seat(k): [round(float(v), 1) for v in vals[:4]] + ([round(float(vals[4]), 3)] if len(vals) >= 5 else [])
             for k, vals in (seat_boxes_1920 or {}).items()
@@ -238,6 +239,7 @@ def build_snapshot_context(room_id: str, show_id: Optional[str] = None) -> dict:
 
     viol_set = set()
     miss_set = set()
+    phone_set = set()
     for a in active_alerts:
         sid = a.get("seat_id")
         if not sid:
@@ -248,15 +250,19 @@ def build_snapshot_context(room_id: str, show_id: Optional[str] = None) -> dict:
             miss_set.add(ns)
         elif atype in VIOLATION_ALERT_TYPES:
             viol_set.add(ns)
+        elif atype == "suspected_phone_usage":
+            phone_set.add(ns)
 
     # Nếu phiên đã xử lý xong (lịch sử) và có meta snapshot thì giữ nguyên dữ liệu lúc quét
     if not active_alerts and meta:
         viol_set = {normalize_seat(s) for s in meta.get("illegal_occupants", [])}
         miss_set = {normalize_seat(s) for s in meta.get("missing_guests", [])}
+        phone_set = {normalize_seat(s) for s in meta.get("phone_usage_seats", [])}
 
     live_tap_A = get_seats(clean_room, clean_show) if clean_show else set()
     meta_tap_B = {normalize_seat(s) for s in (meta or {}).get("tap_B", [])}
-    valid_seated = sorted((meta_tap_B & live_tap_A) - viol_set - miss_set)
+    phone_set.intersection_update((meta or {}).get("phone_usage_seats", []))
+    valid_seated = sorted((meta_tap_B & live_tap_A) - viol_set - miss_set - phone_set)
     violation_seats = sorted(viol_set)
     missing_seats = sorted(miss_set - viol_set)
 
@@ -265,6 +271,7 @@ def build_snapshot_context(room_id: str, show_id: Optional[str] = None) -> dict:
     for status_label, seat_list in (
         ("violation", violation_seats),
         ("missing", missing_seats),
+        ("phone_usage", sorted(phone_set - viol_set - miss_set)),
         ("valid", valid_seated),
     ):
         for sid in seat_list:
@@ -345,6 +352,8 @@ def render_annotated_snapshot_bytes(ctx: dict) -> bytes:
                 cv2.rectangle(overlay, (rx1, ry1), (rx2, ry2), (11, 158, 245), -1)
         elif st == "valid":
             cv2.rectangle(overlay, (rx1, ry1), (rx2, ry2), (105, 185, 16), -1)
+        elif st == "phone_usage":
+            cv2.rectangle(overlay, (rx1, ry1), (rx2, ry2), (170, 70, 135), -1)
 
     cv2.addWeighted(overlay, 0.28, img, 0.72, 0.0, img)
 
@@ -361,12 +370,13 @@ def render_annotated_snapshot_bytes(ctx: dict) -> bytes:
         rx1, ry1, rx2, ry2 = reg["rect_px"]
         box_w = max(24, rx2 - rx1)
 
-        if st == "valid":
-            cv2.rectangle(img, (rx1, ry1), (rx2, ry2), (118, 200, 34), thin_thick, cv2.LINE_AA)
+        if st in {"valid", "phone_usage"}:
+            border, fill = ((188, 105, 160), (120, 45, 110)) if st == "phone_usage" else ((118, 200, 34), (65, 130, 22))
+            cv2.rectangle(img, (rx1, ry1), (rx2, ry2), border, thin_thick, cv2.LINE_AA)
             sc, thk, tw, th = _fit_label_scale(sid, font, box_w, sub_base_scale)
             ph = th + 6
             ly1 = max(ry1, ry2 - ph)
-            cv2.rectangle(img, (rx1, ly1), (rx2, ry2), (65, 130, 22), -1)
+            cv2.rectangle(img, (rx1, ly1), (rx2, ry2), fill, -1)
             tx = rx1 + max(2, (box_w - tw) // 2)
             ty = ry2 - max(3, (ph - th) // 2)
             cv2.putText(img, sid, (tx, ty), font, sc, (255, 255, 255), thk, cv2.LINE_AA)

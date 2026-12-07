@@ -5,9 +5,28 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
 
 import 'package:mobile_app/core/database/hive_service.dart';
+import 'package:mobile_app/core/network/api_client.dart';
 import 'package:mobile_app/features/alerts/presentation/cs_damaged_seat_screen.dart';
 
 void main() {
+  test('Vé do backend ký hợp lệ, vé đổi ghế và chữ ký cũ bị từ chối', () async {
+    const room = 'room1';
+    const show = '2099-12-05T15:05';
+    const ticket = 'ZZTEST-OFFLINE-01';
+    ApiClient.setTicketQrPublicKeyForTest('Kh2ZJ95QJebzAhF2G_Hq3E4fHALdxmS4DG8F-88eO0A');
+    addTearDown(ApiClient.logout);
+    const signature = 'ed25519.nwAacyfMmbqKdfgDUX2CIVf0mwrja5ueWG1ZiidEYsd-iiSUwACT6JuoGAIwaz8BprOl8oyxcG3A6eSkSgtrAg';
+    expect(await ApiClient.verifyTicketQrSignature(
+      room: room, show: show, ticket: ticket, seat: 'C11', signature: signature,
+    ), isTrue);
+    expect(await ApiClient.verifyTicketQrSignature(
+      room: room, show: show, ticket: ticket, seat: 'C10', signature: signature,
+    ), isFalse);
+    expect(await ApiClient.verifyTicketQrSignature(
+      room: room, show: show, ticket: ticket, seat: 'C11', signature: '0000deadbeef0000',
+    ), isFalse);
+  });
+
   group('Báo ghế hư', () {
     testWidgets(
       'Không còn ghế chọn sẵn; chọn và bỏ chọn ghế trực tiếp trên sơ đồ Báo ghế hư',

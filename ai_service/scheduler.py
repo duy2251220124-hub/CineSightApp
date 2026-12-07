@@ -365,7 +365,7 @@ AUTO_SCHEDULE_RULES_CATALOG = [
     {
         "code": "R3",
         "title": "Khoảng nghỉ dọn phòng bắt buộc (Turnover Gap)",
-        "summary": "Giữa 2 suất liên tiếp trong cùng phòng cách nhau tối thiểu 15 phút (tùy chỉnh 10–30p) để dọn vệ sinh và đảm bảo biên độ quét AI mốc T-5 & T-3.",
+        "summary": "Giữa 2 suất liên tiếp trong cùng phòng cách nhau tối thiểu 15 phút (tùy chỉnh 10–30p) để dọn vệ sinh và chuẩn bị trước lượt quét AI T−3 của suất kế tiếp.",
     },
     {
         "code": "R4",

@@ -115,11 +115,12 @@ class RecordedVerifier(HeadVsBagVerifier):
         finally:
             self.region = "far_tile"
 
-    def score_boxes(self, img, head_boxes):
+    def score_boxes(self, img, head_boxes, *, neutral_position=False):
         started = time.perf_counter()
-        scores = super().score_boxes(img, head_boxes)
+        scores = super().score_boxes(img, head_boxes, neutral_position=neutral_position)
         self.elapsed_ms += (time.perf_counter() - started) * 1000
-        self.calls.append({"region": self.region, "boxes": head_boxes, "scores": scores})
+        self.calls.append({"region": self.region, "boxes": head_boxes, "scores": scores,
+                           "neutral_position": neutral_position})
         return scores
 
 
@@ -158,7 +159,7 @@ def evaluate_image(entry, path, config, seats, *, detector, verifier, prior, sta
         boxes = predict_heads_ir(
             calls, img, conf=config["conf"], iou=config["iou"], imgsz=config["imgsz"],
             use_flip_wbf=config["flip_wbf"], already_preprocessed=True,
-            verifier=verifier, use_far_zoom=config["far_zoom"],
+            verifier=verifier, use_far_zoom=config["far_zoom"], seats_config=seats,
         )
         stage1 = calls.calls
         if stage == "verifier" and len(stage1) != len(prior["stage1"]):

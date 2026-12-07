@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 
 import 'package:mobile_app/theme/app_theme.dart';
@@ -43,6 +44,8 @@ class _CSSeatMapScreenState extends State<CSSeatMapScreen> {
       : 136;
 
   bool _isLoading = true;
+  String? _seatStatusError;
+  int _seatStatusRequest = 0;
   late String _cleanRoomId;
   String _selectedShowId = '';
   String _selectedMovieTitle = '';
@@ -308,21 +311,34 @@ class _CSSeatMapScreenState extends State<CSSeatMapScreen> {
   }
 
   Future<void> _loadSeatStatus() async {
-    setState(() => _isLoading = true);
+    if (!mounted) return;
+    final request = ++_seatStatusRequest;
+    final showId = _selectedShowId;
+    setState(() {
+      _isLoading = true;
+      _seatStatusError = null;
+    });
 
-    final List<String> occupied = [];
-    if (_selectedShowId.isNotEmpty &&
-        _selectedShowId != 'auto' &&
-        _selectedShowId != 'all') {
-      final tickets = await ApiClient.fetchTickets(
-        _cleanRoomId,
-        _selectedShowId,
-      );
-      for (var t in tickets) {
-        if (t['seat'] != null) occupied.add(t['seat'].toString());
-        if (t['seat_id'] != null) occupied.add(t['seat_id'].toString());
+    List<String> occupied = [];
+    try {
+      if (showId.isNotEmpty && showId != 'auto' && showId != 'all') {
+        occupied = await ApiClient.fetchScannedSeatIds(_cleanRoomId, showId);
       }
+    } catch (error) {
+      if (!mounted || request != _seatStatusRequest) return;
+      final status = error is DioException ? error.response?.statusCode : null;
+      setState(() {
+        _isLoading = false;
+        _seatStatusError = switch (status) {
+          401 => 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.',
+          403 => 'Tài khoản chưa có quyền xem số ghế đã soát.',
+          404 => 'Suất chiếu không còn trong lịch. Hãy chọn suất khác.',
+          _ => 'Chưa tải được trạng thái ghế. Vui lòng thử lại.',
+        };
+      });
+      return;
     }
+    if (!mounted || request != _seatStatusRequest) return;
 
     final incidents = await ApiClient.getIncidents(
       roomId: _cleanRoomId,
@@ -358,13 +374,13 @@ class _CSSeatMapScreenState extends State<CSSeatMapScreen> {
     final alertMap = <String, Map<String, dynamic>>{};
     for (var a in alerts) {
       if (a is! Map) continue;
-      if (_selectedShowId.isNotEmpty &&
+      if (showId.isNotEmpty &&
           a['show_id'] != null &&
-          a['show_id'].toString() != _selectedShowId) {
+          a['show_id'].toString() != showId) {
         continue;
       }
       final atype = a['alert_type']?.toString() ?? '';
-      if (atype == 'over_capacity') continue;
+      if (atype == 'over_capacity' || atype == 'suspected_phone_usage') continue;
       final alertCopy = Map<String, dynamic>.from(a);
       if (a['seat_ids'] != null && a['seat_ids'] is List) {
         for (var s in a['seat_ids']) {
@@ -383,7 +399,7 @@ class _CSSeatMapScreenState extends State<CSSeatMapScreen> {
       }
     }
 
-    if (mounted) {
+    if (mounted && request == _seatStatusRequest) {
       setState(() {
         _occupiedSeats = occupied;
         _reportedSeats
@@ -558,7 +574,7 @@ class _CSSeatMapScreenState extends State<CSSeatMapScreen> {
                       ),
                     ),
                     const SizedBox(height: 8),
-                    Row(
+                    if (!_isLoading && _seatStatusError == null && _selectedShowId.isNotEmpty) Row(
                       children: [
                         Expanded(
                           child: ClipRRect(
@@ -634,12 +650,19 @@ class _CSSeatMapScreenState extends State<CSSeatMapScreen> {
               CSAppCard(
                 child: Column(
                   children: [
-                    _isLoading
-                        ? const Padding(
+                    if (_isLoading)
+                      const Padding(
                             padding: EdgeInsets.symmetric(vertical: 40),
                             child: Center(child: CircularProgressIndicator()),
-                          )
-                        : CSSeatMap(
+                      )
+                    else if (_seatStatusError != null) ...[
+                      Text(_seatStatusError!, textAlign: TextAlign.center),
+                      TextButton(
+                        onPressed: _loadSeatStatus,
+                        child: const Text('Tải lại trạng thái ghế'),
+                      ),
+                    ] else
+                      CSSeatMap(
                             roomId: _cleanRoomId,
                             showWarnings: true,
                             occupiedSeats: _occupiedSeats,
@@ -668,7 +691,9 @@ class _CSSeatMapScreenState extends State<CSSeatMapScreen> {
 
                               ScaffoldMessenger.of(context)
                                   .hideCurrentSnackBar();
-                              final isOcc = _occupiedSeats.contains(seatId);
+                              final isOcc = _occupiedSeats.any(
+                                (seat) => _normSeatKey(seat) == _normSeatKey(seatId),
+                              );
                               final isRep = _reportedSeats.contains(seatId);
                               final isWarn = _warningSeats.contains(seatId);
 

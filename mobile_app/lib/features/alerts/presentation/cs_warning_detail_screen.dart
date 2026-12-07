@@ -78,39 +78,37 @@ class _CSWarningDetailScreenState extends State<CSWarningDetailScreen> {
   Widget build(BuildContext context) {
     final alert = widget.alertData ?? {};
     final type = alert['alert_type']?.toString() ?? 'illegal_occupant';
-    final isHopping = alert['suspected_type'] == 'vip_seat_hopping';
     final isDup = type == 'duplicate_scan';
     final isForged = type == 'forged_ticket';
     final isIllegal = type == 'illegal_occupant' || isDup || isForged;
     final isMissing = type == 'missing_guest';
+    final isPhoneUsage = type == 'suspected_phone_usage';
     final color = isIllegal ? CSAppColors.danger : (isMissing ? CSAppColors.warning : CSAppColors.primary);
 
-    final title = isHopping
-        ? 'Nghi vấn tự ý nâng hạng ghế VIP (VIP Seat Hopping)'
-        : isDup
-            ? 'Gian lận quét trùng vé đa thiết bị'
-            : isForged
-                ? 'Phát hiện vé giả mạo chữ ký số'
-                : isIllegal
-                    ? 'Khách ngồi sai ghế / Không vé'
-                    : (isMissing ? 'Ghế trống bất thường (Vắng khách)' : 'Cảnh báo vượt tải');
-    
-    final desc = isHopping
-        ? (alert['hopping_message']?.toString() ??
-            'Hệ thống phát hiện ghế VIP đang có người ngồi chưa soát vé đồng thời có ghế Thường đã soát vé nhưng để trống.')
-        : isDup
-            ? (alert['detail']?.toString() ??
-                'Phát hiện vé cho vị trí ghế này được quét trùng trên nhiều thiết bị khi đồng bộ Offline.')
-            : isForged
-                ? (alert['detail']?.toString() ??
-                    'Mã QR vé không khớp chữ ký số HMAC-SHA256 của hệ thống.')
-                : isIllegal
-                    ? 'Hệ thống AI camera phát hiện có người ngồi tại vị trí ghế này nhưng không có dữ liệu vé hợp lệ đã soát tại cửa.'
-                    : (isMissing
-                        ? 'Vé cho ghế này đã được nhân viên soát hợp lệ tại cửa, nhưng camera AI ghi nhận thực tế ghế đang để trống.'
-                        : 'Tổng số người thực tế trong phòng vượt quá số lượng ghế quy định.');
+    final title = switch (type) {
+      'duplicate_scan' => 'Gian lận quét trùng vé đa thiết bị',
+      'forged_ticket' => 'Phát hiện vé giả mạo chữ ký số',
+      'illegal_occupant' => 'Khách ngồi sai ghế / Không vé',
+      'suspected_phone_usage' => 'Nghi dùng điện thoại',
+      'missing_guest' => 'Ghế đã soát vé nhưng vắng người ngồi',
+      _ => 'Cảnh báo vượt tải',
+    };
+    final desc = switch (type) {
+      'duplicate_scan' => alert['detail']?.toString() ??
+          'Phát hiện vé cho vị trí ghế này được quét trùng trên nhiều thiết bị khi đồng bộ Offline.',
+      'forged_ticket' => alert['detail']?.toString() ??
+          'Máy chủ không xác thực được chữ ký số của mã QR vé.',
+      'illegal_occupant' =>
+        'Hệ thống AI camera phát hiện có người ngồi tại vị trí ghế này nhưng không có dữ liệu vé hợp lệ đã soát tại cửa.',
+      'suspected_phone_usage' =>
+        'Phát hiện vùng sáng gần mặt khách. Vui lòng kiểm tra tại ghế để xác nhận nguồn sáng.',
+      'missing_guest' =>
+        'Vé cho ghế này đã được nhân viên soát hợp lệ tại cửa, nhưng camera AI ghi nhận thực tế ghế đang để trống.',
+      _ => 'Tổng số người thực tế trong phòng vượt quá số lượng ghế quy định.',
+    };
 
     final seat = alert['seat_id'] ?? alert['seats'] ?? 'N/A';
+    final suggestedSeat = alert['possible_new_seat']?.toString();
     final tier = alert['seat_tier']?.toString() ?? ApiClient.getSeatTier('$seat');
     final room = _formatRoom(alert['room_id']?.toString());
     final show = alert['show_id']?.toString() ?? 'N/A';
@@ -157,6 +155,13 @@ class _CSWarningDetailScreenState extends State<CSWarningDetailScreen> {
                                 'Mã cảnh báo: #${widget.alertId}',
                                 style: TextStyle(color: CSAppColors.muted, fontSize: 11),
                               ),
+                              if (isMissing && suggestedSeat != null && suggestedSeat.isNotEmpty) ...[
+                                const SizedBox(height: 5),
+                                Text(
+                                  'Dự đoán · $seat vắng, khách có thể đã đổi chỗ sang $suggestedSeat.',
+                                  style: TextStyle(color: CSAppColors.textPrimary, fontSize: 12),
+                                ),
+                              ],
                             ],
                           ),
                         ),
@@ -234,19 +239,11 @@ class _CSWarningDetailScreenState extends State<CSWarningDetailScreen> {
                         ),
                         const SizedBox(height: 12),
                         _buildRow(
-                          'Vị trí ghế vi phạm:',
+                          'Vị trí ghế:',
                           '$seat (${tier == "VIP" ? "Ghế VIP" : "Ghế Thường"})',
                           isBold: true,
                           highlightColor: color,
                         ),
-                        if (isHopping) ...[
-                          const Divider(height: 18),
-                          _buildRow(
-                            'Đối chiếu nâng hạng:',
-                            'Từ ghế Thường ${alert["hopping_from"]} ➔ VIP $seat',
-                            highlightColor: const Color(0xFFD97706),
-                          ),
-                        ],
                         const Divider(height: 18),
                         _buildRow('Số vé đã quét:', '${alert['scanned_tickets_count'] ?? 'N/A'} vé'),
                         const Divider(height: 18),
@@ -287,7 +284,9 @@ class _CSWarningDetailScreenState extends State<CSWarningDetailScreen> {
                         ),
                         const SizedBox(height: 8),
                         Text(
-                          isIllegal
+                          isPhoneUsage
+                              ? 'Kiểm tra ghế $seat và nhắc khách nếu thấy đang dùng điện thoại.'
+                              : isIllegal
                               ? '👉 Nhân viên vào phòng chiếu kiểm tra vị trí ghế $seat, nhắc nhở khách về đúng ghế hoặc mời khách ra quầy mua bổ sung vé.'
                               : '👉 Nhân viên kiểm tra xem khách có đang đi vệ sinh hoặc đổi sang ghế khác trong rạp hay không.',
                           style: const TextStyle(
@@ -303,7 +302,7 @@ class _CSWarningDetailScreenState extends State<CSWarningDetailScreen> {
                   CSPrimaryButton(
                     label: _isResolving
                         ? 'Đang cập nhật...'
-                        : '1. Đã xử lý vi phạm (Yêu cầu về đúng ghế)',
+                        : (isPhoneUsage ? 'Đã kiểm tra' : '1. Đã xử lý vi phạm (Yêu cầu về đúng ghế)'),
                     icon: Icons.check_circle_outline,
                     onPressed: _isResolving
                         ? null
